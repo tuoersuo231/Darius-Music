@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace CurrentLyrics.Services;
 
@@ -62,15 +63,63 @@ public static class Palette
 
     public static string Hex(Color color) => $"{color.R:X2}{color.G:X2}{color.B:X2}";
 
+    /// <summary>Perceptual (0..1) luminance of one colour — the same scale <see cref="BackdropLuminance"/>
+    /// reports, so a picked colour and a photo can be compared directly.</summary>
+    public static double RelativeLuminance(Color color) => RelLum(color);
+
+    /// <summary>
+    /// Mean perceptual luminance of a picture, measured on a ≤32 px downsample. This is what the eye
+    /// actually sees behind the panels when a 背景图 / 当前歌曲封面 is used — the ink choice has to come
+    /// from here, not from the colour picker (see <see cref="Apply"/>).
+    /// </summary>
+    public static double BackdropLuminance(BitmapSource? image)
+    {
+        if (image == null || image.PixelWidth < 1 || image.PixelHeight < 1) return 0.5;
+        try
+        {
+            int w = Math.Min(32, image.PixelWidth);
+            int h = Math.Min(32, image.PixelHeight);
+            BitmapSource small = image;
+            if (image.PixelWidth > w || image.PixelHeight > h)
+            {
+                var scaled = new TransformedBitmap(image,
+                    new ScaleTransform((double)w / image.PixelWidth, (double)h / image.PixelHeight));
+                scaled.Freeze();
+                small = scaled;
+            }
+            if (small.Format != PixelFormats.Bgra32)
+            {
+                var converted = new FormatConvertedBitmap(small, PixelFormats.Bgra32, null, 0);
+                converted.Freeze();
+                small = converted;
+            }
+            int width = small.PixelWidth, height = small.PixelHeight;
+            int stride = width * 4;
+            var pixels = new byte[stride * height];
+            small.CopyPixels(pixels, stride, 0);
+            double sum = 0, weight = 0;
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                double a = pixels[i + 3] / 255.0;
+                if (a < 0.02) continue;       // fully transparent pixels are not part of the picture
+                sum += a * RelLum(Color.FromRgb(pixels[i + 2], pixels[i + 1], pixels[i]));
+                weight += a;
+            }
+            return weight > 0 ? Math.Clamp(sum / weight, 0, 1) : 0.5;
+        }
+        catch { return 0.5; }
+    }
+
     /// <summary>
     /// One light paper palette. The user's 背景色 only supplies hue and saturation — lightness is
     /// pinned high, so the interface stays readable no matter what is picked, and the colour is
     /// carried by the side bar and the top band instead of bleeding into every panel.
     /// </summary>
-    public static void Apply(string accentHex, string surfaceHex, bool glassy = false, byte maxPlate = 0xFF)
+    public static byte Apply(string accentHex, string surfaceHex, bool glassy = false, byte maxPlate = 0xFF)
     {
+        ApplyCount++;
         var resources = Application.Current?.Resources;
-        if (resources == null) return;
+        if (resources == null) return 0;
 
         var seed = Parse(Normalize(surfaceHex, DefaultSurface));
         byte surfaceAlpha = SurfaceAlpha(Normalize(surfaceHex, DefaultSurface));
@@ -118,19 +167,21 @@ public static class Palette
         var selected = Step(sign * 0.085f);
         var accentSoft = Step(-sign * 0.035f);
 
-        // Ink is mixed out of the face colour, so the second and third text levels keep their
-        // contrast whether the panel is white, mid grey or black.
-        var ink = lightFace ? Color.FromRgb(0x12, 0x14, 0x18) : Color.FromRgb(0xF2, 0xF3, 0xF6);
-        var text = Blend(ink, card, 0.02);
-        var dim = Blend(ink, card, 0.30);
-        var faint = Blend(ink, card, 0.48);
-
         // With a photo behind the window the cards go translucent so the picture actually reads.
         // An explicit alpha in the 背景色 (the 透明 option: "00RRGGBB") wins and is used verbatim: 00 means
         // the window really is see-through, with no tint of our own on top.
         byte plate = surfaceAlpha < 0xFF ? surfaceAlpha : glassy ? (byte)0xDA : (byte)0xFF;
         // 频谱藏在壁纸和面板中间时，面板必须让一点透明出来，否则柱子一根都透不出来。
         if (maxPlate < plate) plate = maxPlate;
+
+        // Ink is mixed out of the face colour, so the second and third text levels keep their
+        // contrast whether the panel is white, mid grey or black. This is the *application* ink: every
+        // ordinary window (设置 / 频谱 / 菜单) paints a panel of its own and reads on that. The window
+        // that has a photo behind it overrides these three keys locally — see ApplyPictureInk.
+        var ink = lightFace ? Color.FromRgb(0x12, 0x14, 0x18) : Color.FromRgb(0xF2, 0xF3, 0xF6);
+        var text = Blend(ink, card, 0.02);
+        var dim = Blend(ink, card, 0.30);
+        var faint = Blend(ink, card, 0.48);
 
         Set(resources, "WindowBrush", Solid(window));
         Set(resources, "SidebarBrush", Solid(WithAlpha(window, plate)));
@@ -159,6 +210,7 @@ public static class Palette
         Set(resources, "TextBrush", Solid(text));
         Set(resources, "TextDimBrush", Solid(dim));
         Set(resources, "TextFaintBrush", Solid(faint));
+        LastPlate = plate;
 
         var gradient = new LinearGradientBrush
         {
@@ -230,7 +282,108 @@ public static class Palette
         };
         accentLine.Freeze();
         Set(resources, "AccentLineBrush", accentLine);
+        return plate;
     }
+    /// <summary>QA: how many times the whole colour ramp was rebuilt. Dragging 背景暗度 /
+    /// 背景不透明度 must not move this (that rebuild is what made the screen flicker).</summary>
+    public static int ApplyCount { get; private set; }
+
+    /// <summary>The plate alpha the last <see cref="Apply"/> used (255 = opaque panels).</summary>
+    public static byte LastPlate { get; private set; } = 0xFF;
+
+    /// <summary>QA: 0.22 is the crossover where white and dark ink have roughly equal contrast
+    /// (≈ L* 58, sRGB 0.50); a picture below it is "dark" and gets white text.</summary>
+    public const double InkCrossover = 0.22;
+
+    /// <summary>
+    /// Pure ink decision for text that sits on a <b>picture</b> instead of on a panel. The panels paint
+    /// at <paramref name="plate"/> alpha over the photo, so what is really behind the glyphs is
+    /// <c>plate·surface + (1-plate)·photo</c>. With 背景色=透明 (plate 0) a light 背景色 used to keep
+    /// dark ink over a dark cover, and the text read as nothing (user: 背景色较深时字体要变白).
+    /// </summary>
+    public static (double EffLum, bool DarkInk, Color Text, Color Dim, Color Faint) PictureInk(
+        string surfaceHex, byte plate, double pictureLum)
+    {
+        double effLum = CompositeLuminance(surfaceHex, plate, pictureLum);
+        return InkForLuminance(effLum, Parse(Normalize(surfaceHex, DefaultSurface)));
+    }
+
+    /// <summary>面板(plate)压在图上之后的合成亮度：0..1。</summary>
+    public static double CompositeLuminance(string surfaceHex, byte plate, double pictureLum)
+    {
+        var seed = Parse(Normalize(surfaceHex, DefaultSurface));
+        double surfLum = RelLum(seed);
+        return plate / 255.0 * surfLum + (1 - plate / 255.0) * Math.Clamp(pictureLum, 0, 1);
+    }
+
+    /// <summary>给定"文字后面有多亮"，产出三级文字色。压得越暗→越白。</summary>
+    public static (double EffLum, bool DarkInk, Color Text, Color Dim, Color Faint) InkForLuminance(
+        double effLum, Color seed)
+    {
+        bool darkInk = effLum >= InkCrossover;
+        // The dim levels have to fall *away* from the ink, so the blend target is the panel colour when
+        // the ink is dark and near-black when the ink is white (over a dark picture the panel is dark).
+        var ink = darkInk ? Color.FromRgb(0x12, 0x14, 0x18) : Color.FromRgb(0xF2, 0xF3, 0xF6);
+        var mix = darkInk ? Color.FromRgb(seed.R, seed.G, seed.B) : Color.FromRgb(0x0A, 0x0C, 0x11);
+        return (effLum, darkInk, Blend(ink, mix, 0.02), Blend(ink, mix, 0.30), Blend(ink, mix, 0.48));
+    }
+
+    /// <summary>
+    /// Window-local override of the three text levels, for the one window whose text stands on the
+    /// backdrop picture. The application palette keeps the ink that matches the picked 背景色 — every
+    /// other window paints its own panel and must stay readable (a global flip turned the settings
+    /// window white-on-white). When the picture agrees with the surface, the override is removed so the
+    /// window follows the app palette again.
+    /// </summary>
+    public static void ApplyPictureInk(Window window, string surfaceHex, byte plate, double pictureLum)
+    {
+        var seed = Parse(Normalize(surfaceHex, DefaultSurface));
+        bool havePicture = !double.IsNaN(pictureLum);
+        if (!havePicture && plate > 0)
+        {
+            // 没有图片、面板又不是透明的：文字压在面板上，跟着应用配色走。
+            ClearInk(window);
+            return;
+        }
+        // 透明背景又没有封面时面板一个像素都不画，字是直接浮在桌面上的；桌面深浅不可知，给白字
+        // （用户：启动透明模式但暂时没有封面背景时字体要白色）。
+        double effLum = havePicture ? CompositeLuminance(surfaceHex, plate, pictureLum) : 0.0;
+        var (luminance, darkInk, text, dim, faint) = InkForLuminance(effLum, seed);
+        LastEffectiveLuminance = luminance;
+        LastInkIsDark = darkInk;
+        if ((RelLum(seed) >= InkCrossover) == darkInk)
+        {
+            ClearInk(window);
+            return;
+        }
+        window.Resources["TextBrush"] = Solid(text);
+        window.Resources["TextDimBrush"] = Solid(dim);
+        window.Resources["TextFaintBrush"] = Solid(faint);
+    }
+
+    /// <summary>Drops the window-local ink so the window follows the application palette again.</summary>
+    public static void ClearInk(Window window)
+    {
+        window.Resources.Remove("TextBrush");
+        window.Resources.Remove("TextDimBrush");
+        window.Resources.Remove("TextFaintBrush");
+    }
+
+    /// <summary>QA: the effective luminance behind the last picture layer.</summary>
+    public static double LastEffectiveLuminance { get; private set; } = double.NaN;
+
+    public static bool LastInkIsDark { get; private set; } = true;
+
+    /// <summary>QA: the three text levels actually handed to the resource dictionary.</summary>
+    public static string DescribeInk()
+    {
+        var resources = Application.Current?.Resources;
+        if (resources == null) return "";
+        string BrushHex(string key) => resources[key] is SolidColorBrush b ? "#" + Hex(b.Color) : "?";
+        return $"effLum={LastEffectiveLuminance:0.000} darkInk={LastInkIsDark} " +
+               $"text={BrushHex("TextBrush")} dim={BrushHex("TextDimBrush")} faint={BrushHex("TextFaintBrush")}";
+    }
+
     private static void Set(ResourceDictionary resources, string key, object value)
     {
         resources[key] = value;

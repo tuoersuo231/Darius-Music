@@ -506,12 +506,303 @@ public static class Program
             app.Shutdown();
             return;
         }
+        if (Arg(args, "--cover-tint-qa") is { Length: > 0 } coverProbeAudio)
+        {
+            // 只用一条命令跑完整条取色链路：读封面 → 取主色 → 按不同强度/深度合成。
+            var lines = new List<string> { "audio=" + coverProbeAudio };
+            try
+            {
+                var probeSong = Services.TagReader.Read(coverProbeAudio);
+                lines.Add("title=" + probeSong.DisplayTitle);
+                lines.Add("hasCover=" + (probeSong.Cover != null)
+                    + " size=" + (probeSong.Cover is { } bmp2 ? $"{bmp2.PixelWidth}x{bmp2.PixelHeight}" : "-"));
+                var tintInfo = Services.CoverColorExtractor.Extract(probeSong.Cover);
+                // 把封面也存一份，方便肉眼核对"取到的颜色是不是这张图上的颜色"。
+                if (probeSong.Cover is { } coverBitmap)
+                {
+                    try
+                    {
+                        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(coverBitmap));
+                        System.IO.Directory.CreateDirectory(Services.AppPaths.DataDir);
+                        using var stream = System.IO.File.Create(
+                            System.IO.Path.Combine(Services.AppPaths.DataDir, "cover-tint-cover.png"));
+                        encoder.Save(stream);
+                    }
+                    catch { }
+                }
+                if (tintInfo is not { } tint)
+                {
+                    lines.Add("extract=(none)");
+                }
+                else
+                {
+                    lines.Add($"extracted=#{tint.Color.R:X2}{tint.Color.G:X2}{tint.Color.B:X2} gray={tint.IsGray} L={tint.Lightness:0.000}");
+                    var fixedProbe = Services.SpectrumOptions.Current.ResolveFixedColor();
+                    lines.Add($"fixed=#{fixedProbe.R:X2}{fixedProbe.G:X2}{fixedProbe.B:X2}");
+                    foreach (double depth in new[] { 0.0, 0.55, 1.0 })
+                    {
+                        foreach (double strength in new[] { 1.0, 0.5 })
+                        {
+                            var composed = Services.CoverTintState.Compose(
+                                fixedProbe, strength, depth,
+                                tint.IsGray ? null : tint.Color, tint.Lightness);
+                            lines.Add($"depth={depth:0.00} strength={strength:0.00} -> #{composed.R:X2}{composed.G:X2}{composed.B:X2}");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lines.Add("error=" + ex.Message);
+            }
+            try
+            {
+                System.IO.Directory.CreateDirectory(Services.AppPaths.DataDir);
+                File.WriteAllLines(System.IO.Path.Combine(Services.AppPaths.DataDir, "cover-tint-qa.txt"), lines);
+            }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (Arg(args, "--color-probe") is { Length: > 0 } probeImage)
+        {
+            // 只读自检：给一张图，打印从里面取到的频谱主色（封面取色功能的回归用）。
+            var lines = new List<string> { "image=" + probeImage };
+            try
+            {
+                var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                bitmap.UriSource = new Uri(System.IO.Path.GetFullPath(probeImage));
+                bitmap.EndInit();
+                bitmap.Freeze();
+                var info = Services.CoverColorExtractor.Extract(bitmap);
+                lines.Add(info is { } r
+                    ? $"color=#{r.Color.R:X2}{r.Color.G:X2}{r.Color.B:X2} gray={r.IsGray} L={r.Lightness:0.000}"
+                    : "color=(none)");
+            }
+            catch (Exception ex)
+            {
+                lines.Add("error=" + ex.Message);
+            }
+            var probeReport = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(probeReport))
+                probeReport = System.IO.Path.Combine(Services.AppPaths.DataDir, "color-probe.txt");
+            try { File.WriteAllLines(probeReport, lines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (args.Contains("--scrim-state-qa"))
+        {
+            // 背景暗度只在真的显示封面/背景图时才铺那层黑。这里把两个状态都打出来。
+            var stateLines = new List<string>();
+            var stateController = new PlayerController(settings);
+            var stateWindow = new MainWindow(stateController);
+            stateWindow.Show();
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Pump(400);
+            stateLines.Add("loaded:  " + stateWindow.DebugScrimState);
+            stateWindow.ApplyAppearance();
+            Pump(200);
+            stateLines.Add("applied: " + stateWindow.DebugScrimState);
+            stateWindow.DebugSetScrim(70);
+            Pump(200);
+            stateLines.Add("drag70:  " + stateWindow.DebugScrimState);
+            string stateReport = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(stateReport))
+                stateReport = System.IO.Path.Combine(Services.AppPaths.DataDir, "scrim-state-qa.txt");
+            try { File.WriteAllLines(stateReport, stateLines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (args.Contains("--spectrum-enable-qa"))
+        {
+            // 「进设置里把频谱打开，结果不显示」：控件显示出来了，但采集服务在启动那次因为
+            // Enabled=false 没开始抓音频，柱子永远是 0。这里走同一条 RefreshAll() 路，报服务状态。
+            var enableLines = new List<string>();
+            var enableController = new PlayerController(settings);
+            var enableWindow = new MainWindow(enableController);
+            enableWindow.Show();
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Services.SpectrumOptions.Current.Enabled = false;
+            Controls.SpectrumView.RefreshAll();
+            Pump(300);
+            enableLines.Add("disabled=" + Controls.SpectrumView.DebugServiceState);
+            Services.SpectrumOptions.Current.Enabled = true;
+            Controls.SpectrumView.RefreshAll();
+            Pump(600);
+            enableLines.Add("enabled=" + Controls.SpectrumView.DebugServiceState);
+            enableLines.Add("layer=" + enableWindow.DebugSpectrumLayer());
+            enableLines.Add("bars=" + Services.SpectrumOptions.Current.Bars);
+            var enableReport = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(enableReport))
+                enableReport = System.IO.Path.Combine(Services.AppPaths.DataDir, "spectrum-enable-qa.txt");
+            try { File.WriteAllLines(enableReport, enableLines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (args.Contains("--scrim-drag-qa"))
+        {
+            // 拖「背景暗度」不该重建整套配色：重建 = 换窗口 Background + 换全部画刷，分层窗口在
+            // 拖动时整块屏幕会闪（用户报的 bug）。这里拖 30 次，数一下 Palette.Apply 被调用几次。
+            var dragSettings = new AppSettings { ThemeSurface = "00FFFFFF", ThemeImage = "@cover" };
+            var dragController = new PlayerController(dragSettings);
+            var dragWindow = new MainWindow(dragController);
+            dragWindow.Show();
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            dragWindow.UpdateLayout();
+            // 第一次调用会顺带把窗口的配色同步一次（初始 signature 是空的），先热身再取基线。
+            dragWindow.DebugSetScrim(0);
+            int baseline = Services.Palette.ApplyCount;
+            var last = "";
+            for (int i = 0; i <= 30; i++)
+                last = dragWindow.DebugSetScrim(i * 100.0 / 30.0);
+            int during = Services.Palette.ApplyCount - baseline;
+            var report = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(report))
+                report = System.IO.Path.Combine(Services.AppPaths.DataDir, "scrim-drag-qa.txt");
+            try
+            {
+                File.WriteAllLines(report, new[]
+                {
+                    $"paletteAppliesDuringDrag={during} (want 0)",
+                    last,
+                    "darkInk=" + Services.Palette.LastInkIsDark,
+                    "effLum=" + Services.Palette.LastEffectiveLuminance.ToString("0.000"),
+                });
+            }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (args.Contains("--defaults-qa"))
+        {
+            // 只读自检：把「全新安装」的默认值原样打印出来。默认值改过之后，这份输出就是回执
+            // （UI 截图只看得见一屏，这里能一次核对全部字段）。
+            var fresh = new AppSettings();
+            var lines = new List<string>
+            {
+                $"desktop.FontSize={fresh.FontSize}",
+                $"desktop.LineWidth={fresh.LineWidth}",
+                $"desktop.LineGap={fresh.LineGap}",
+                $"desktop.Perspective={fresh.Perspective}",
+                $"desktop.TiltAngle={fresh.TiltAngle}",
+                $"desktop.VanishingOffset={fresh.VanishingOffset:0.###}",
+                $"desktop.VisibleLines={fresh.VisibleLines}",
+                $"desktop.CurrentScale={fresh.CurrentScale:0.###}",
+                $"desktop.GlowEnabled={fresh.GlowEnabled}",
+                $"desktop.GlowStrength={fresh.GlowStrength:0.###}",
+                $"desktop.GlowSpread={fresh.GlowSpread:0.###}",
+                $"desktop.GlowColor={fresh.GlowColor}",
+                $"desktop.TextColor={fresh.TextColor}",
+                $"desktop.FontFamily={fresh.FontFamily}",
+                $"desktop.Translation={fresh.Translation}",
+                $"desktop.Opacity={fresh.Opacity:0.###}",
+                $"desktop.Anchor={fresh.Anchor:0.###}",
+                $"player.FontSize={fresh.PlayerFontSize}",
+                $"player.VisibleLines={fresh.PlayerVisibleLines}",
+                $"player.CurrentScale={fresh.PlayerCurrentScale:0.###}",
+                $"player.LineGap={fresh.PlayerLineGap}",
+                $"player.Translation={fresh.PlayerTranslation}",
+                $"player.Perspective={fresh.PlayerPerspective}",
+                $"player.TiltAngle={fresh.PlayerTiltAngle}",
+                $"player.VanishingOffset={fresh.PlayerVanishingOffset:0.###}",
+                $"player.GlowColor={fresh.PlayerGlowColor}",
+                $"player.BackdropBlur={fresh.PlayerBackdropBlur}",
+                $"player.BackdropOpacity={fresh.PlayerBackdropOpacity:0.###}",
+                $"theme.Blur={fresh.ThemeBlur}",
+                $"theme.Scrim={fresh.ThemeScrim}",
+                $"theme.Image={fresh.ThemeImage}",
+                $"theme.Surface={fresh.ThemeSurface}",
+                $"theme.Opacity={fresh.ThemeOpacity}",
+            };
+            var freshSpectrum = new SpectrumSettings();
+            lines.Add($"spectrum.Enabled={freshSpectrum.Enabled}");
+            lines.Add($"spectrum.PanelSeeThrough={freshSpectrum.PanelSeeThrough}");
+            lines.Add($"spectrum.Height={freshSpectrum.Height:0.###}");
+            lines.Add($"spectrum.Bars={freshSpectrum.Bars}");
+            lines.Add($"spectrum.Gap={freshSpectrum.Gap:0.###}");
+            lines.Add($"spectrum.CornerRadius={freshSpectrum.CornerRadius:0.###}");
+            lines.Add($"spectrum.Opacity={freshSpectrum.Opacity:0.###}");
+            lines.Add($"spectrum.Color={freshSpectrum.Color}");
+            lines.Add($"spectrum.Darkness={freshSpectrum.Darkness:0.###}");
+            lines.Add($"spectrum.CoverTint={freshSpectrum.CoverTint}");
+            lines.Add($"spectrum.CoverTintStrength={freshSpectrum.CoverTintStrength:0.###}");
+            lines.Add($"spectrum.CoverTintDepth={freshSpectrum.CoverTintDepth:0.###}");
+            lines.Add($"spectrum.CoverTintVivid={freshSpectrum.CoverTintVivid:0.###}");
+            lines.Add($"spectrum.FreqMin={freshSpectrum.FreqMin:0.###}");
+            lines.Add($"spectrum.FreqMax={freshSpectrum.FreqMax:0.###}");
+            lines.Add($"spectrum.BoostPerBar={freshSpectrum.BoostPerBar:0.###}");
+            lines.Add($"spectrum.FloorDb={freshSpectrum.FloorDb:0.###}");
+            lines.Add($"spectrum.SpanDb={freshSpectrum.SpanDb:0.###}");
+            lines.Add($"spectrum.FastMs={freshSpectrum.FastMs:0.###}");
+            lines.Add($"spectrum.SlowMs={freshSpectrum.SlowMs:0.###}");
+            lines.Add($"spectrum.Ghost={freshSpectrum.Ghost}");
+            lines.Add($"spectrum.GhostAlpha={freshSpectrum.GhostAlpha}");
+            lines.Add($"spectrum.Peak={freshSpectrum.Peak}");
+            lines.Add($"spectrum.PeakThickness={freshSpectrum.PeakThickness:0.###}");
+            lines.Add($"spectrum.Steps={freshSpectrum.Steps}");
+            lines.Add($"spectrum.Mirror={freshSpectrum.Mirror}");
+            var defaultsReport = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(defaultsReport))
+                defaultsReport = System.IO.Path.Combine(Services.AppPaths.DataDir, "defaults-qa.txt");
+            try { File.WriteAllLines(defaultsReport, lines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
+        if (Arg(args, "--ink-qa") is { Length: > 0 } inkImage)
+        {
+            // 只读自检：一张背景图 + 几种背景色，打印调色板最终交给界面的文字颜色。
+            // 用户报的是「背景较深时字看不见」—— 这一条就是那段判断的回归证据。
+            var lines = new List<string> { "image=" + inkImage };
+            try
+            {
+                var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                bitmap.UriSource = new Uri(System.IO.Path.GetFullPath(inkImage));
+                bitmap.EndInit();
+                bitmap.Freeze();
+                double lum = Services.Palette.BackdropLuminance(bitmap);
+                lines.Add($"pictureLum={lum:0.000}");
+                foreach (var surface in new[] { "00E8EEF8", "24E8EEF8", "E8EEF8", "07080B" })
+                {
+                    byte plate = Services.Palette.Apply(Services.Palette.DefaultAccent, surface, true, 0xFF);
+                    var (effLum, darkInk, inkText, inkDim, inkFaint) =
+                        Services.Palette.PictureInk(surface, plate, lum);
+                    lines.Add($"surface={surface} plate={plate} effLum={effLum:0.000} darkInk={darkInk} " +
+                              $"text=#{inkText.R:X2}{inkText.G:X2}{inkText.B:X2} " +
+                              $"dim=#{inkDim.R:X2}{inkDim.G:X2}{inkDim.B:X2} " +
+                              $"faint=#{inkFaint.R:X2}{inkFaint.G:X2}{inkFaint.B:X2}");
+                }
+                // 没有背景图时（纯背景色）必须还和以前一样：浅色→深字，深色→白字。
+                Services.Palette.Apply(Services.Palette.DefaultAccent, "E8EEF8");
+                lines.Add("no-picture light " + Services.Palette.DescribeInk());
+                Services.Palette.Apply(Services.Palette.DefaultAccent, "07080B");
+                lines.Add("no-picture dark  " + Services.Palette.DescribeInk());
+            }
+            catch (Exception ex)
+            {
+                lines.Add("error=" + ex.Message);
+            }
+            var inkReport = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(inkReport))
+                inkReport = System.IO.Path.Combine(Services.AppPaths.DataDir, "ink-qa.txt");
+            try { File.WriteAllLines(inkReport, lines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
         if (args.Contains("--f11-qa"))
         {
             RunF11Qa(app, args, settings);
             return;
-        }
-        if (args.Contains("--key-qa"))
+        }        if (args.Contains("--key-qa"))
         {
             RunKeyQa(app, args, settings);
             return;
@@ -6213,6 +6504,15 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             spectrumWindow.Show();
             for (int i = 0; i < 10; i++) Pump(app, 80);
             Save(spectrumWindow, Path.Combine(dir, "spectrum-window.png"));
+            // 面板透出 / 背景暗度 在中段，单独截一张；再拖一次暗度，证明它和界面外观共用同一个设置。
+            string panelProbe = spectrumWindow.DebugScrollMid();
+            for (int i = 0; i < 4; i++) Pump(app, 60);
+            Save(spectrumWindow, Path.Combine(dir, "spectrum-panel.png"));
+            string scrimProbe = spectrumWindow.DebugSetDarkness(55);
+            for (int i = 0; i < 4; i++) Pump(app, 60);
+            Save(spectrumWindow, Path.Combine(dir, "spectrum-scrim55.png"));
+            File.AppendAllText(Path.Combine(dir, "layout.txt"),
+                Environment.NewLine + "panel: " + panelProbe + " | scrim drag: " + scrimProbe);
             File.AppendAllText(Path.Combine(dir, "layout.txt"),
                 Environment.NewLine + "spectrum scroll: " + spectrumWindow.DebugScrollEnd());
             for (int i = 0; i < 6; i++) Pump(app, 80);
@@ -6240,6 +6540,11 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
                 Environment.NewLine + "spectrum color: " + spectrumWindow.DebugPickColor("FF8844"));
             for (int i = 0; i < 8; i++) Pump(app, 80);
             Save(spectrumWindow, Path.Combine(dir, "spectrum-color.png"));
+            // 颜色卡片里的「用封面颜色」开关 + 取色强度
+            File.AppendAllText(Path.Combine(dir, "layout.txt"),
+                Environment.NewLine + "spectrum cover-tint: " + spectrumWindow.DebugShowColorCard());
+            for (int i = 0; i < 8; i++) Pump(app, 80);
+            Save(spectrumWindow, Path.Combine(dir, "spectrum-cover.png"));
             File.AppendAllText(Path.Combine(dir, "layout.txt"),
                 Environment.NewLine + "spectrum layer: " + spectrumWindow.DebugLayer() +
                 " parent=" + main.DebugSpectrumLayer());

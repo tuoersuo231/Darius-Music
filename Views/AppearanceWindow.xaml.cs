@@ -27,14 +27,17 @@ public partial class AppearanceWindow : Window
     private readonly AppSettings _settings;
     private readonly Action<AppSettings> _onApply;
     private readonly Action? _onPreview;
+    private readonly Action? _onBackdrop;
     private bool _initializing = true;
 
-    public AppearanceWindow(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null)
+    public AppearanceWindow(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null,
+        Action? onBackdrop = null)
     {
         InitializeComponent();
         _settings = settings;
         _onApply = onApply;
         _onPreview = onPreview ?? (() => onApply(settings));
+        _onBackdrop = onBackdrop;
 
         RebuildSurfacePresets();
 
@@ -42,7 +45,14 @@ public partial class AppearanceWindow : Window
         {
             if (_initializing) return;
             txtThemeOpacity.Text = $"{e.NewValue:0}%";
-            Apply(s => s.ThemeOpacity = Math.Round(e.NewValue));
+            if (_onBackdrop != null)
+            {
+                // 只改一层 alpha。走 Apply 的话每帧会重跑整套配色（换窗口 Background、换全部画刷）
+                // 并写一次盘，分层窗口在拖动时整块屏幕都在闪（用户 1.3.30）。
+                _settings.ThemeOpacity = Math.Round(e.NewValue);
+                _onBackdrop();
+            }
+            else Apply(s => s.ThemeOpacity = Math.Round(e.NewValue));
         };
         sldThemeBlur.ValueChanged += (_, e) =>
         {
@@ -54,7 +64,12 @@ public partial class AppearanceWindow : Window
         {
             if (_initializing) return;
             txtThemeScrim.Text = $"{e.NewValue:0}%";
-            Apply(s => s.ThemeScrim = Math.Round(e.NewValue));
+            if (_onBackdrop != null)
+            {
+                _settings.ThemeScrim = Math.Round(e.NewValue);
+                _onBackdrop();
+            }
+            else Apply(s => s.ThemeScrim = Math.Round(e.NewValue));
         };
         chkMinimizeOnClose.Checked += (_, _) =>
         {

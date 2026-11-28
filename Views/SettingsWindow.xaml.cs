@@ -102,76 +102,9 @@ public partial class SettingsWindow : Window
         sldGlowSpread.Value = _settings.GlowSpread * 100;
         sldAnchor.Value = _settings.Anchor * 100;
 
-        rbBackdropCover.IsChecked = _settings.BackdropMode == BackdropMode.Cover;
-        rbBackdropImage.IsChecked = _settings.BackdropMode == BackdropMode.Image;
-        rbBackdropColor.IsChecked = _settings.BackdropMode == BackdropMode.Color;
-        rbBackdropNone.IsChecked = _settings.BackdropMode == BackdropMode.Transparent;
-        sldBackdropBlur.Value = _settings.BackdropBlur;
-        sldBackdropOpacity.Value = _settings.BackdropOpacity * 100;
-        txtBackdropBlur.Text = ((int)_settings.BackdropBlur).ToString();
-        txtBackdropOpacity.Text = $"{(int)Math.Round(_settings.BackdropOpacity * 100)}%";
-        txtBackdropColorHex.Text = "#" + _settings.BackdropColor.ToUpperInvariant();
-        var swatch = new System.Windows.Media.SolidColorBrush(ParseHex(_settings.BackdropColor, System.Windows.Media.Color.FromRgb(0x0E, 0x11, 0x18)));
-        btnBackdropColor.Background = swatch;
-
-        sldBackdropBlur.ValueChanged += (_, e) =>
-        {
-            txtBackdropBlur.Text = ((int)e.NewValue).ToString();
-            Apply(s => s.BackdropBlur = Math.Round(e.NewValue));
-        };
-        sldBackdropOpacity.ValueChanged += (_, e) =>
-        {
-            txtBackdropOpacity.Text = $"{(int)Math.Round(e.NewValue)}%";
-            Apply(s => s.BackdropOpacity = Math.Round(e.NewValue) / 100.0);
-        };
-
-        sldBackdropWidth.Value = Math.Min(1400, _settings.BackdropWidth);
-        sldBackdropHeight.Value = Math.Min(900, _settings.BackdropHeight);
-        txtBackdropWidth.Text = _settings.BackdropWidth > 0 ? $"{(int)_settings.BackdropWidth} px" : "自动";
-        txtBackdropHeight.Text = _settings.BackdropHeight > 0 ? $"{(int)_settings.BackdropHeight} px" : "自动";
-        sldBackdropWidth.ValueChanged += (_, e) =>
-        {
-            txtBackdropWidth.Text = e.NewValue > 0.5 ? $"{(int)e.NewValue} px" : "自动";
-            Apply(s => s.BackdropWidth = Math.Round(e.NewValue));
-        };
-        sldBackdropHeight.ValueChanged += (_, e) =>
-        {
-            txtBackdropHeight.Text = e.NewValue > 0.5 ? $"{(int)e.NewValue} px" : "自动";
-            Apply(s => s.BackdropHeight = Math.Round(e.NewValue));
-        };
-
-        chkBackdropFade.IsChecked = _settings.BackdropFadeEnabled;
-        chkBackdropFade.Checked += (_, _) => Apply(s => s.BackdropFadeEnabled = true);
-        chkBackdropFade.Unchecked += (_, _) => Apply(s => s.BackdropFadeEnabled = false);
-        sldFadeStrength.Value = _settings.BackdropFadeStrength;
-        sldFadeH.Value = _settings.BackdropFadeH;
-        sldFadeV.Value = _settings.BackdropFadeV;
-        txtFadeStrength.Text = $"{(int)_settings.BackdropFadeStrength}%";
-        txtFadeH.Text = PercentText(_settings.BackdropFadeH);
-        txtFadeV.Text = PercentText(_settings.BackdropFadeV);
-        sldFadeStrength.ValueChanged += (_, e) =>
-        {
-            txtFadeStrength.Text = $"{(int)e.NewValue}%";
-            Apply(s => s.BackdropFadeStrength = Math.Round(e.NewValue));
-        };
-        sldFadeH.ValueChanged += (_, e) =>
-        {
-            txtFadeH.Text = PercentText(e.NewValue);
-            // 1/7 of the width is the ceiling, so this one keeps a decimal (the cap is 14.2857%).
-            Apply(s => s.BackdropFadeH = Math.Round(e.NewValue, 1));
-        };
-        sldFadeV.ValueChanged += (_, e) =>
-        {
-            txtFadeV.Text = PercentText(e.NewValue);
-            Apply(s => s.BackdropFadeV = Math.Round(e.NewValue));
-        };
         sldOffset.Value = _settings.OffsetMs;
         UpdateLabels();
     }
-
-    /// <summary>Whole percentages stay "8%"; the 1/7 cap (14.2857) reads "14.3%".</summary>
-    private static string PercentText(double value) =>
-        (Math.Abs(value - Math.Round(value)) < 0.05 ? Math.Round(value).ToString("0") : value.ToString("0.#")) + "%";
 
     private void UpdateLabels()
     {
@@ -192,12 +125,9 @@ public partial class SettingsWindow : Window
         btnGlowColor.Background = new SolidColorBrush(DesktopLyricsWindow.ParseColor(_settings.GlowColor));
         glowPanel.IsEnabled = _settings.GlowEnabled;
         glowPanel.Opacity = _settings.GlowEnabled ? 1 : 0.45;
-        // 显示在其他应用上层 only makes sense over a transparent backdrop (an opaque panel parked on
-        // top of every app is not usable), so the row follows the backdrop mode. Normalized() clears the
-        // flag in the other modes; the checkbox has to be pulled back to that value without re-applying.
-        bool transparent = _settings.BackdropMode == BackdropMode.Transparent;
-        aboveRow.IsEnabled = transparent;
-        aboveRow.Opacity = transparent ? 1 : 0.45;
+        // 桌面歌词只剩透明背景，所以「显示在其他应用上层」永远可用。
+        aboveRow.IsEnabled = true;
+        aboveRow.Opacity = 1;
         _syncingUi = true;
         chkAboveApps.IsChecked = _settings.OverlayAboveApps;
         _syncingUi = false;
@@ -344,59 +274,6 @@ public partial class SettingsWindow : Window
         change(_settings);
         UpdateLabels();
         QueueApply();
-    }
-
-    // ---------- backdrop ----------
-    private void OnBackdropModeChecked(object sender, RoutedEventArgs e)
-    {
-        var mode = sender == rbBackdropImage ? BackdropMode.Image
-                 : sender == rbBackdropColor ? BackdropMode.Color
-                 : sender == rbBackdropNone ? BackdropMode.Transparent
-                 : BackdropMode.Cover;
-        Apply(s => s.BackdropMode = mode);
-    }
-
-    private void OnPickBackdropImage(object sender, RoutedEventArgs e)
-    {
-        var dialog = new Microsoft.Win32.OpenFileDialog
-        {
-            Title = "选择歌词背景图",
-            Filter = "图片|*.jpg;*.jpeg;*.png;*.webp;*.bmp",
-            CheckFileExists = true,
-        };
-        if (dialog.ShowDialog(this) != true) return;
-        Apply(s =>
-        {
-            s.BackdropImage = dialog.FileName;
-            s.BackdropMode = BackdropMode.Image;
-        });
-        rbBackdropImage.IsChecked = true;
-    }
-
-    private void OnPickBackdropColor(object sender, RoutedEventArgs e)
-    {
-        // Inline panel right under the colour row — no second window for a colour.
-        if (backdropPickerHost.Content is Controls.ColorPickerPanel)
-        {
-            backdropPickerHost.Content = null;
-            return;
-        }
-        var panel = new Controls.ColorPickerPanel(_settings.BackdropColor);
-        panel.Committed += hex =>
-        {
-            ApplyBackdropColor(hex);
-            backdropPickerHost.Content = null;
-        };
-        panel.Cancelled += () => backdropPickerHost.Content = null;
-        backdropPickerHost.Content = panel;
-    }
-
-    private void ApplyBackdropColor(string hex)
-    {
-        Apply(s => { s.BackdropColor = hex; s.BackdropMode = BackdropMode.Color; });
-        rbBackdropColor.IsChecked = true;
-        txtBackdropColorHex.Text = "#" + hex;
-        btnBackdropColor.Background = new System.Windows.Media.SolidColorBrush(ParseHex(hex, System.Windows.Media.Color.FromRgb(0x0E, 0x11, 0x18)));
     }
 
     private static System.Windows.Media.Color ParseHex(string hex, System.Windows.Media.Color fallback)

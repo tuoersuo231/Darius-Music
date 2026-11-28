@@ -15,14 +15,14 @@ public enum PlayMode { Sequential, RepeatOne }
 public sealed class AppSettings
 {
     public bool Enabled { get; set; } = true;
-    public bool Translation { get; set; } = true;
-    public double FontSize { get; set; } = 64;      // current-line size, 28..120
+    public bool Translation { get; set; } = false;
+    public double FontSize { get; set; } = 35;      // current-line size, 28..120
     public double Opacity { get; set; } = 0.92;     // .35..1
     public long OffsetMs { get; set; } = 0;          // global lyric offset
     public Dictionary<string, long> SongOffsets { get; set; } = new();  // per-song override
     public double Height { get; set; } = 0.05;      // legacy island slot
-    public double LineWidth { get; set; } = 680;    // wrap width of the lyric column
-    public double LineGap { get; set; } = 6;        // extra gap between cues
+    public double LineWidth { get; set; } = 550;    // wrap width of the lyric column
+    public double LineGap { get; set; } = 15;       // extra gap between cues
     public double Anchor { get; set; } = 0.5;       // vertical reading anchor, 0..1
     public bool Backdrop { get; set; } = false;     // legacy soft scrim
     public BackdropMode BackdropMode { get; set; } = BackdropMode.Cover;
@@ -44,19 +44,19 @@ public sealed class AppSettings
     public double BackdropFadeH { get; set; } = 8;          // % of width, max 1/7
     public double BackdropFadeV { get; set; } = 8;          // % of height, max 1/5
     public bool Perspective { get; set; } = false;  // 3D tilted lyric plane
-    public double TiltAngle { get; set; } = -32;    // rotation around Y in degrees
-    public double VanishingOffset { get; set; } = 1.6; // 交点距离，单位=列宽
-    public int VisibleLines { get; set; } = 7;      // total cues on screen (odd)
+    public double TiltAngle { get; set; } = -45;    // rotation around Y in degrees
+    public double VanishingOffset { get; set; } = 2.0; // 交点距离，单位=列宽
+    public int VisibleLines { get; set; } = 9;      // total cues on screen (odd)
     /// <summary>streaming quality requested from the proxy: standard | exhigh | lossless | jymaster</summary>
     public bool CustomPosition { get; set; }             // user dragged the overlay
     public double WindowX { get; set; }                  // dragged position (DIPs)
     public double WindowY { get; set; }
-    public double CurrentScale { get; set; } = 1.56; // current line vs neighbours
+    public double CurrentScale { get; set; } = 1.70; // current line vs neighbours
     public bool GlowEnabled { get; set; } = true;
-    public double GlowStrength { get; set; } = 0.7; // 0..2
+    public double GlowStrength { get; set; } = 0.8; // 0..2
     public double GlowSpread { get; set; } = 1;     // .5..2
     public string TextColor { get; set; } = "FFFFFF";
-    public string GlowColor { get; set; } = "E0E0E0";
+    public string GlowColor { get; set; } = "C1C2C4";
 
     // Desktop-only extras
     public bool Locked { get; set; } = false;       // true = mouse click-through
@@ -87,11 +87,11 @@ public sealed class AppSettings
 
     // ---- 界面外观（整个窗口共用） ----
     public string ThemeAccent { get; set; } = Palette.DefaultAccent;   // 主色
-    public string ThemeSurface { get; set; } = Palette.DefaultSurface; // 背景色
+    public string ThemeSurface { get; set; } = "00FFFFFF"; // 背景色（默认透明，色板白）
     public double ThemeOpacity { get; set; } = 100;   // 背景不透明度 0..100
-    public double ThemeBlur { get; set; } = 0;        // 背景磨砂 0..60 px
-    public double ThemeScrim { get; set; } = 0;       // 背景暗度 0..100（铺一层黑，越大越暗）
-    public string ThemeImage { get; set; } = "";      // 自定义背景图，空 = 不用图
+    public double ThemeBlur { get; set; } = 15;       // 背景磨砂 0..60 px
+    public double ThemeScrim { get; set; } = 35;      // 背景暗度 0..100（铺一层黑，越大越暗）
+    public string ThemeImage { get; set; } = Palette.CoverToken; // 默认跟当前歌曲封面，空 = 不用图
 
     /// <summary>
     /// 用户自己调过的背景色（最近的在前）。界面外观的「常用背景色」里，每多一个就把最后一个默认色挤掉，
@@ -101,8 +101,8 @@ public sealed class AppSettings
     public string UpdateFeed { get; set; } = "";      // 更新清单来源：文件夹或 http 地址
 
     // ---- 正在播放窗口（与桌面歌词完全独立的一套参数，互不影响） ----
-    public double PlayerFontSize { get; set; } = 34;      // 歌词字号
-    public int PlayerVisibleLines { get; set; } = 5;      // 可见行数
+    public double PlayerFontSize { get; set; } = 30;      // 歌词字号
+    public int PlayerVisibleLines { get; set; } = 7;      // 可见行数
     public double PlayerCurrentScale { get; set; } = 1.35; // 当前行放大
     public double PlayerLineGap { get; set; } = 12;       // 行间距
     public double PlayerLineWidth { get; set; }           // 0 = 跟随窗口宽度
@@ -110,18 +110,18 @@ public sealed class AppSettings
     public bool PlayerGlow { get; set; } = true;          // 辉光
     /// <summary>3D 倾斜歌词（播放器页自己的一套，和桌面歌词的 Perspective 无关）</summary>
     public bool PlayerPerspective { get; set; }
-    public double PlayerTiltAngle { get; set; } = -32;     // 绕 Y 轴角度
-    public double PlayerVanishingOffset { get; set; } = 1.6; // 交点距离，单位=列宽
+    public double PlayerTiltAngle { get; set; } = -45;     // 绕 Y 轴角度
+    public double PlayerVanishingOffset { get; set; } = 1.3; // 交点距离，单位=列宽
     public double PlayerGlowStrength { get; set; } = 0.7; // 辉光强度 0..2
     public double PlayerGlowSpread { get; set; } = 1;      // 辉光范围 0.5..2（半径系数由它推）
-    public string PlayerGlowColor { get; set; } = "E0E0E0"; // 辉光颜色
+    public string PlayerGlowColor { get; set; } = "C1C2C4"; // 辉光颜色
     public string PlayerTextColor { get; set; } = "FFFFFF"; // 歌词文字颜色
-    public double PlayerBackdropBlur { get; set; } = 42;  // 背景模糊
-    public double PlayerBackdropOpacity { get; set; } = 0.62; // 背景暗度（越大越暗）
+    public double PlayerBackdropBlur { get; set; } = 20;  // 背景模糊
+    public double PlayerBackdropOpacity { get; set; } = 0.50; // 背景暗度（越大越暗）
     /// <summary>播放页：歌词画在频谱之上（关掉则频谱盖在歌词上）。</summary>
     public bool PlayerLyricsAboveSpectrum { get; set; } = true;
     public double Scale { get; set; } = 1.0;        // global size multiplier
-    public string FontFamily { get; set; } = "Microsoft YaHei UI";
+    public string FontFamily { get; set; } = "LXGW WenKai";
     public double Volume { get; set; } = 0.85;
 
     /// <summary>Last Volume-Mixer level for this app (0..1), restored on the next launch.</summary>
@@ -231,15 +231,18 @@ public sealed class AppSettings
         LineWidth = Math.Clamp(LineWidth, 240, 1600),
         LineGap = Math.Clamp(LineGap, 0, 60),
         Anchor = Math.Clamp(Anchor, 0, 1),
-        Backdrop = Backdrop,
-        BackdropMode = BackdropMode,
+        // 桌面歌词的背景整组删掉了（1.3.28）：色块/图片/磨砂/边缘渐变/背景宽高全都只服务那块底板，
+        // 而底板每次重烘焙是 20–45 ms —— 拖字号、拖模糊时卡顿，屏幕边缘跟着闪，用户实测「透明就没事」。
+        // 字段留着只为读旧 config.json 不报错，一律压成透明；这里写死，不再接受别处改回来。
+        Backdrop = false,
+        BackdropMode = BackdropMode.Transparent,
         BackdropColor = Sanitize(BackdropColor, "0E1118"),
-        BackdropImage = BackdropImage ?? "",
-        BackdropBlur = Math.Clamp(BackdropBlur, 0, 60),
-        BackdropOpacity = Math.Clamp(BackdropOpacity, 0.1, 1),
-        BackdropWidth = Math.Clamp(BackdropWidth, 0, 4000),
-        BackdropHeight = Math.Clamp(BackdropHeight, 0, 4000),
-        BackdropFadeEnabled = BackdropFadeEnabled,
+        BackdropImage = "",
+        BackdropBlur = 0,
+        BackdropOpacity = 1,
+        BackdropWidth = 0,
+        BackdropHeight = 0,
+        BackdropFadeEnabled = false,
         BackdropFadeStrength = Math.Clamp(BackdropFadeStrength, 0, 100),
         BackdropFadeH = Math.Clamp(BackdropFadeH, 0, MaxFadeHPercent),
         BackdropFadeV = Math.Clamp(BackdropFadeV, 0, MaxFadeVPercent),
@@ -262,7 +265,8 @@ public sealed class AppSettings
         GlowColor = Sanitize(GlowColor, "E0E0E0"),
         Locked = Locked,
         Topmost = Topmost,
-        OverlayAboveApps = OverlayAboveApps && BackdropMode == BackdropMode.Transparent,
+        // 背景永远是透明了，所以「显示在其他应用上层」不再有前提条件。
+        OverlayAboveApps = OverlayAboveApps,
         // 快捷键本身以前根本没有参与 Normalized()，而 Normalized() 在每次 Load 和 Save 都会被调用 —
         // 于是用户改过的键当场写进文件成了默认值，重启后又变回默认值，看起来就是「改不了」。
         // 同时这里顺带规范化：旧版残留的裸字母（"P"）不再合法，会换成新的默认值 "Ctrl+P"。

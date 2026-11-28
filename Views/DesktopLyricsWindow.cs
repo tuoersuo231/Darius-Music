@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using System.Windows.Shapes;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
@@ -35,10 +36,6 @@ public sealed class DesktopLyricsWindow : Window
     private DateTime _lastClick = DateTime.MinValue;
     private bool _demo;
     private bool _userMove;
-    private readonly Image _backdropImage;
-    private BitmapSource? _backdropBitmap;
-    private double _backdropOpacity = 1.0;
-    private System.Windows.Media.Imaging.BitmapSource? _backdropCustom;
     private bool _loggedVisible;
     private ContextMenu? _menu;
 
@@ -62,7 +59,7 @@ public sealed class DesktopLyricsWindow : Window
         Background = Brushes.Transparent;
         ShowInTaskbar = false;
         ShowActivated = false;
-        Topmost = settings.OverlayAboveApps && settings.BackdropMode == BackdropMode.Transparent;
+        Topmost = settings.OverlayAboveApps;
         ResizeMode = ResizeMode.NoResize;
         WindowStartupLocation = WindowStartupLocation.Manual;
         Title = "Darius Music";
@@ -72,8 +69,8 @@ public sealed class DesktopLyricsWindow : Window
 
         _stack = new LyricStackView
         {
-            // The backdrop is a sibling element (see _backdropImage): it carries the baked edge ramp,
-            // and the stack only draws glyphs on top of it.
+            // 桌面歌词只剩透明一种背景（1.3.28），所以「底板由宿主画」这个开关只是让文字层永远不去
+            // 自己画磨砂/色块 —— 宿主现在什么都不画，窗口就是纯文字。
             BackdropDrawnByHost = true,
             // Hit-testable so the lyric column itself can be dragged (and right-clicked).
             IsHitTestVisible = true,
@@ -110,17 +107,6 @@ public sealed class DesktopLyricsWindow : Window
         _meta.Children.Add(_metaTitle);
         _meta.Children.Add(_metaArtist);
 
-        // The backdrop is a plain Image element whose bitmap already carries frost, edge ramp and
-        // opacity. Keeping it out of the per-frame path is what makes the overlay cheap (~12% of one
-        // core while playing, vs ~50% when the whole window is recomposited every frame).
-        _backdropImage = new Image
-        {
-            Stretch = Stretch.Fill,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Top,
-            IsHitTestVisible = false,
-        };
-
         // The lyric column sits inside its own host so a vertical alpha ramp can be applied to the
         // text alone (the backdrop image is a sibling and must not be masked). Without it a cue that
         // ran into the window edge was sliced mid-glyph; the per-line alpha alone can only dim a whole
@@ -130,7 +116,6 @@ public sealed class DesktopLyricsWindow : Window
         _lyricsHost.SizeChanged += (_, _) => UpdateLyricsMask();
 
         _root = new Grid();
-        _root.Children.Add(_backdropImage);
         _root.Children.Add(_lyricsHost);
         _root.Children.Add(_meta);
         Content = _root;
@@ -186,20 +171,11 @@ public sealed class DesktopLyricsWindow : Window
             ApplyOverlayTopmost();
             if (_settings.OverlayAboveApps) QueueRaise();
         };
-        // 背景宽高 changes the window size, and ActualWidth still reports the *old* size while
-        // ApplySettings runs, so the backdrop has to be rebuilt once the new layout is in place.
+        // 字号/列宽变化会改窗口尺寸；以前这里会顺手重烘焙底图（20–45 ms），那正是「拖字号卡一下」
+        // 的来源。现在没有底图了，尺寸变化只剩一次重排 + 一次重绘。
         SizeChanged += (_, _) =>
         {
             if (!IsLoaded) return;
-            if (_settings.BackdropMode == BackdropMode.Transparent)
-            {
-                _backdropBitmap = null;
-                _backdropImage.Source = null;
-            }
-            else
-            {
-                UpdateBackdropVisual(_settings);
-            }
             PaintSoon();
         };
 
@@ -365,14 +341,14 @@ public sealed class DesktopLyricsWindow : Window
     /// overlay ends up hidden behind them. With this on, the overlay puts itself back at the top of the
     /// topmost band every time another window is activated (no activation of its own: the window is
     /// WS_EX_NOACTIVATE, so the bump never takes focus from the app underneath).
-    /// Transparent backdrop only; <see cref="AppSettings.Normalized"/> clears it in the other modes.
+    /// 桌面歌词只有透明背景，所以这个开关不再有前提条件。
     /// </summary>
     private void ApplyOverlayTopmost()
     {
         // 唯一的置顶开关。关掉它就是普通窗口：别的窗口（包括播放器自己）会盖住歌词，这样开关
         // 两个方向都能立刻看见变化；以前还叠了一个 Topmost，普通窗口下两边画面一模一样，
         // 用户只能判成「关了也还在上面」。
-        bool above = _settings.OverlayAboveApps && _settings.BackdropMode == BackdropMode.Transparent;
+        bool above = _settings.OverlayAboveApps;
         Topmost = above;
         if (above) RaiseAbove();
         else SinkBelowOthers();
@@ -477,7 +453,7 @@ public sealed class DesktopLyricsWindow : Window
         _aboveWatchdogTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         _aboveWatchdogTimer.Tick += (_, _) =>
         {
-            if (!_settings.OverlayAboveApps || _settings.BackdropMode != BackdropMode.Transparent) return;
+            if (!_settings.OverlayAboveApps) return;
             if (AnythingAbove()) RaiseAbove();
         };
         _aboveWatchdogTimer.Start();
@@ -509,7 +485,7 @@ public sealed class DesktopLyricsWindow : Window
             if (_foregroundHook != IntPtr.Zero) return;
             _foregroundProc = (_, _, hwnd, _, _, _, _) =>
             {
-                if (!_settings.OverlayAboveApps || _settings.BackdropMode != BackdropMode.Transparent) return;
+                if (!_settings.OverlayAboveApps) return;
                 if (hwnd == new WindowInteropHelper(this).Handle) return;
                 QueueRaise();
             };
@@ -528,6 +504,12 @@ public sealed class DesktopLyricsWindow : Window
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
+        // 每帧都 SetWindowPos(SWP_FRAMECHANGED) 会让整个窗口重新计算非客户区并重绘，
+        // 拖动「背景模糊 / 边缘渐变 / 背景宽高」时屏幕边缘那阵轻度闪烁就是它（用户反馈）。
+        var key = $"{hwnd}|{_settings.Locked}|{_settings.OverlayAboveApps}";
+        if (key == _styleKey) return;
+        _styleKey = key;
+
         var ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
         ex |= NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
         if (_settings.Locked) ex |= NativeMethods.WS_EX_TRANSPARENT;
@@ -536,6 +518,8 @@ public sealed class DesktopLyricsWindow : Window
         NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_FRAMECHANGED);
     }
+
+    private string _styleKey = "";
 
     private void LogState(string where)
     {
@@ -574,11 +558,10 @@ public sealed class DesktopLyricsWindow : Window
     private void RepositionWindow()
     {
         var area = SystemParameters.WorkArea;
-        // The window *is* the backdrop: it never gets smaller than the lyric column (the stack
-        // reports that minimum), and a manual size can only grow it.
+        // The window is exactly the lyric column now: no backdrop to grow for.
         var minimum = _stack.ContentMinimum;
-        double wantedWidth = _settings.BackdropWidth > 0 ? _settings.BackdropWidth : _settings.LineWidth + 36;
-        double wantedHeight = _settings.BackdropHeight > 0 ? _settings.BackdropHeight : minimum.Height;
+        double wantedWidth = _settings.LineWidth + 36;
+        double wantedHeight = minimum.Height;
         Width = Math.Min(area.Width - 20, Math.Max(minimum.Width, wantedWidth));
         Height = Math.Min(area.Height - 40, Math.Max(minimum.Height, wantedHeight));
         bool hasPosition = _settings.CustomPosition;
@@ -648,172 +631,7 @@ public sealed class DesktopLyricsWindow : Window
         _metaArtist.MaxWidth = settings.LineWidth;
 
         RepositionWindow();
-        // Every settings change (a colour drag fires dozens) used to rebuild the frosted backdrop —
-        // a 20–45 ms blur pass for something that did not change. Compare a signature instead.
-        if (BackdropSignature(settings) != _backdropSignature) UpdateBackdropVisual(settings);
         ApplyWindowStyles();
-    }
-
-    private string _backdropSignature = "";
-
-    /// <summary>Everything <see cref="UpdateBackdropVisual"/> actually reads.</summary>
-    private string BackdropSignature(AppSettings settings)
-    {
-        var cover = settings.BackdropMode == BackdropMode.Cover ? _player.Current?.Cover : null;
-        int coverId = cover == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(cover);
-        return $"{settings.BackdropMode}|{settings.BackdropImage}|{coverId}|{settings.BackdropColor}|" +
-               $"{settings.BackdropBlur:0.##}|{settings.BackdropOpacity:0.####}|" +
-               $"{settings.BackdropFadeEnabled}|{settings.BackdropFadeStrength:0.##}|" +
-               $"{settings.BackdropFadeH:0.###}|{settings.BackdropFadeV:0.###}|" +
-               $"{ActualWidth:0.#}x{ActualHeight:0.#}";
-    }
-
-    /// <summary>
-    /// Rebuilds the backdrop bitmap (frost + baked edge fade + baked opacity) and hands it to its own
-    /// element. The bitmap itself is <b>premultiplied</b>: the alpha ramp is multiplied into the
-    /// colour, which is what makes the edge dissolve into genuinely transparent pixels instead of
-    /// adding colour that the alpha claims is not there (that was the visible "boundary line").
-    /// </summary>
-    private void UpdateBackdropVisual(AppSettings settings)
-    {
-        if (settings.BackdropMode == BackdropMode.Transparent)
-        {
-            _backdropBitmap = null;
-            _backdropImage.Source = null;
-            _backdropImage.Width = 0;
-            _backdropImage.Height = 0;
-            _backdropSignature = BackdropSignature(settings);
-            return;
-        }
-
-        double width = Math.Max(2, ActualWidth > 1 ? ActualWidth : Width);
-        double height = Math.Max(2, ActualHeight > 1 ? ActualHeight : Height);
-
-        // Build the backdrop at device resolution so the pixel ramp is exact at the density it is
-        // actually displayed at (a 96-dpi bitmap gets resampled by the compositor).
-        double pixelScale = 1.0;
-        try { pixelScale = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
-        if (pixelScale < 0.5 || pixelScale > 4) pixelScale = 1.0;
-        int pixelWidth = Math.Max(2, (int)Math.Round(width * pixelScale));
-        int pixelHeight = Math.Max(2, (int)Math.Round(height * pixelScale));
-
-        BitmapSource? image = settings.BackdropMode switch
-        {
-            BackdropMode.Image => LoadImage(settings.BackdropImage),
-            BackdropMode.Cover => _player.Current?.Cover ?? LoadImage(settings.BackdropImage),
-            _ => null,
-        };
-
-        // Backdrop opacity is baked into the bitmap's alpha (see FrostToSize); the frame composition
-        // then never needs an opacity group, which was the most expensive part of a compose.
-        _backdropOpacity = Math.Clamp(settings.BackdropOpacity, 0.05, 1);
-
-        if (image == null)
-        {
-            var colour = DesktopLyricsWindow.ParseColor(settings.BackdropColor);
-            var tinted = Color.FromArgb((byte)Math.Round(255 * _backdropOpacity), colour.R, colour.G, colour.B);
-            var solid = new System.Windows.Media.Imaging.RenderTargetBitmap(
-                pixelWidth, pixelHeight, 96 * pixelScale, 96 * pixelScale, PixelFormats.Pbgra32);
-            var dv = new System.Windows.Media.DrawingVisual();
-            using (var dc = dv.RenderOpen())
-                dc.DrawRectangle(new System.Windows.Media.SolidColorBrush(tinted), null,
-                    new Rect(0, 0, width, height));
-            solid.Render(dv);
-            solid.Freeze();
-            _backdropBitmap = solid;
-        }
-        else
-        {
-            _backdropBitmap = Controls.BackdropBlur.FrostToSize(image, (int)Math.Round(settings.BackdropBlur),
-                pixelWidth, pixelHeight,
-                settings.BackdropFadeEnabled ? settings.BackdropFadeStrength : 0,
-                settings.BackdropFadeH, settings.BackdropFadeV, 0.42, _backdropOpacity);
-        }
-
-        _backdropImage.Width = width;
-        _backdropImage.Height = height;
-        _backdropImage.Source = _backdropBitmap;
-        _backdropSignature = BackdropSignature(settings);
-
-        DumpBackdrop();
-        if (!_loggedBackdrop)
-        {
-            _loggedBackdrop = true;
-            LogState($"backdrop-ok {pixelWidth}x{pixelHeight} doc={_stack.HasDocument}");
-        }
-    }
-
-    private bool _loggedBackdrop;
-
-    /// <summary>
-    /// QA: LYRIC_DUMP_BG=1 writes the finished backdrop bitmap plus a premultiplied-alpha audit.
-    /// (Premultiplied violations are what used to turn the feathered edge into a hard line.)
-    /// </summary>
-    private void DumpBackdrop()
-    {
-        if (Environment.GetEnvironmentVariable("LYRIC_DUMP_BG") != "1" || _backdropBitmap == null) return;
-        try
-        {
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(_backdropBitmap));
-            using (var stream = System.IO.File.Create(System.IO.Path.Combine(
-                       AppPaths.DataDir, "backdrop-dump.png")))
-                encoder.Save(stream);
-
-            int w = _backdropBitmap.PixelWidth, h = _backdropBitmap.PixelHeight, stride = w * 4;
-            var px = new byte[stride * h];
-            _backdropBitmap.CopyPixels(px, stride, 0);
-            long violations = 0;
-            for (int i = 0; i < px.Length; i += 4)
-            {
-                int a = px[i + 3];
-                if (px[i] > a + 1 || px[i + 1] > a + 1 || px[i + 2] > a + 1) violations++;
-            }
-            var lines = new List<string>
-            {
-                $"backdrop {w}x{h} premultViolations={violations} of {w * h}",
-                "y = 1/8 height, x: B G R A (as stored, premultiplied)",
-            };
-            int row = Math.Max(0, h / 8) * stride;
-            for (int x = 0; x < Math.Min(w, 260); x += 5)
-            {
-                int i = row + x * 4;
-                lines.Add($"x={x} b={px[i]} g={px[i + 1]} r={px[i + 2]} a={px[i + 3]}");
-            }
-            System.IO.File.WriteAllLines(System.IO.Path.Combine(
-                AppPaths.DataDir, "backdrop-dump.txt"), lines);
-            LogState($"backdrop-premult-violations {violations}");
-        }
-        catch { }
-    }
-
-    /// <summary>Feeds the stack the artwork it needs for cover mode / hit geometry.</summary>
-    private void UpdateBackdrop(AppSettings settings)
-    {
-        var custom = string.IsNullOrWhiteSpace(settings.BackdropImage) ? null : LoadImage(settings.BackdropImage);
-        if (!ReferenceEquals(custom, _backdropCustom))
-        {
-            _backdropCustom = custom;
-            _stack.BackdropImageOverride = custom;
-        }
-        _stack.SetCoverImage(_player.Current?.Cover);
-    }
-
-    private static System.Windows.Media.Imaging.BitmapSource? LoadImage(string path)
-    {
-        try
-        {
-            if (!System.IO.File.Exists(path)) return null;
-            var image = new System.Windows.Media.Imaging.BitmapImage();
-            image.BeginInit();
-            image.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
-            image.UriSource = new Uri(path);
-            image.DecodePixelWidth = 640;
-            image.EndInit();
-            image.Freeze();
-            return image;
-        }
-        catch { return null; }
     }
 
     /// <summary>Called when the lyric document arrives after the track started.</summary>
@@ -895,16 +713,14 @@ public sealed class DesktopLyricsWindow : Window
         UpdateMetaVisibility();
     }
 
-    /// <summary>The artwork for a cloud track lands after the track change; the overlay's cover
-    /// backdrop would otherwise stay on the previous picture (or on nothing).</summary>
+    /// <summary>The artwork for a cloud track lands after the track change; hand it to the stack so the
+    /// glyph geometry/cache is not built from a picture that no longer applies.</summary>
     private void OnCoverArrived(Models.Song song)
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (!ReferenceEquals(_player.Current, song)) return;
-            if (_settings.BackdropMode is not BackdropMode.Cover) return;
             _stack.SetCoverImage(song.Cover);
-            UpdateBackdropVisual(_settings);
             PaintSoon();
         }));
     }
@@ -912,11 +728,7 @@ public sealed class DesktopLyricsWindow : Window
     private void OnTrackChanged()
     {
         _stack.SetDocument(_player.Lyrics, (long)Math.Max(0, _player.PositionMs));
-        if (_settings.BackdropMode is BackdropMode.Cover)
-        {
-            _stack.SetCoverImage(_player.Current?.Cover);
-            UpdateBackdropVisual(_settings);
-        }
+        _stack.SetCoverImage(_player.Current?.Cover);
         var song = _player.Current;
         _metaTitle.Text = song?.DisplayTitle ?? "Darius Music";
         _metaArtist.Text = song == null ? "等待播放" : song.DisplayArtist;
@@ -1028,15 +840,6 @@ public sealed class DesktopLyricsWindow : Window
         };
         menu.Items.Add(translation);
 
-        var backdrop = new MenuItem { Header = "背景柔光", IsCheckable = true, IsChecked = _settings.Backdrop };
-        backdrop.Click += (_, _) =>
-        {
-            _settings.Backdrop = !_settings.Backdrop;
-            SettingsStore.Save(_settings);
-            ApplySettings(_settings);
-        };
-        menu.Items.Add(backdrop);
-
         // 「窗口置顶」和「显示在其他应用上层」原本是两个开关，但它们的区别用户看不出来：只要
         // 置顶开着，普通窗口下两种状态画面完全一样。现在只有一个总开关（下面那个），所以这里
         // 只保留「显示在其他应用上层」，关掉它是真的落到普通窗口层级（立刻生效，不需要切窗口）。
@@ -1045,7 +848,7 @@ public sealed class DesktopLyricsWindow : Window
             Header = "显示在其他应用上层",
             IsCheckable = true,
             IsChecked = _settings.OverlayAboveApps,
-            IsEnabled = _settings.BackdropMode == BackdropMode.Transparent,
+            IsEnabled = true,
         };
         aboveApps.Click += (_, _) =>
         {

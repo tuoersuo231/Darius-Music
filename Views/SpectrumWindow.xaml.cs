@@ -18,6 +18,8 @@ public partial class SpectrumWindow : Window
     private readonly Action _onChanged;
     private readonly SpectrumSettings _settings = SpectrumOptions.Current;
     private readonly DispatcherTimer _save;
+    private DispatcherTimer? _coverWatch;
+    private bool _syncingCover;
     private bool _loading = true;
 
     public SpectrumWindow(Action onChanged)
@@ -40,6 +42,9 @@ public partial class SpectrumWindow : Window
             "0.00", v => $"{v * 100:0}%");
         Hook(sldSeeThrough, 0, 80, () => _settings.PanelSeeThrough, v => _settings.PanelSeeThrough = (int)Math.Round(v),
             txtSeeThrough, " %", "0", null, placement: true);
+        // 颜色暗度：只压频谱自己的颜色（背景由界面外观的「背景暗度」管，两者无关）。
+        Hook(sldDarkness, 0, 100, () => _settings.Darkness, v => _settings.Darkness = v,
+            txtDarkness, " %", "0");
         Hook(sldFreqMin, 20, 2000, () => _settings.FreqMin, v => _settings.FreqMin = v, txtFreqMin, " Hz");
         Hook(sldFreqMax, 1000, 16000, () => _settings.FreqMax, v => _settings.FreqMax = v, txtFreqMax, " Hz");
         Hook(sldBoost, 1.0, 1.6, () => _settings.BoostPerBar, v => _settings.BoostPerBar = v, txtBoost, "×", "0.00",
@@ -61,13 +66,57 @@ public partial class SpectrumWindow : Window
         BindSwitch(chkGhost, () => _settings.Ghost, v => _settings.Ghost = v);
         BindSwitch(chkPeak, () => _settings.Peak, v => _settings.Peak = v);
 
+        // 封面取色：强度 + 深度滑块 + 「当前歌有没有封面」的可用性。
+        Hook(sldCoverTint, 0, 1, () => _settings.CoverTintStrength, v => _settings.CoverTintStrength = v,
+            txtCoverTint, "", "0.00", v => $"{v * 100:0}%");
+        Hook(sldCoverDepth, 0, 1, () => _settings.CoverTintDepth, v => _settings.CoverTintDepth = v,
+            txtCoverDepth, "", "0.00", v => v < 0.25 ? $"偏亮 {v * 100:0}%" : v < 0.65 ? $"适中 {v * 100:0}%" : $"很深 {v * 100:0}%");
+        Hook(sldCoverVivid, 0, 1, () => _settings.CoverTintVivid, v =>
+            {
+                _settings.CoverTintVivid = v;
+                CoverTintState.Invalidate();          // 偏好变了要重新取色
+            },
+            txtCoverVivid, "", "0.00", v => v < 0.2 ? $"占比优先 {v * 100:0}%" : v < 0.7 ? $"均衡 {v * 100:0}%" : $"鲜艳优先 {v * 100:0}%");
+        BindSwitch(chkCoverTint, () => _settings.CoverTint, v => _settings.CoverTint = v);
+        chkCoverTint.Click += (_, _) =>
+        {
+            // 开关只是"想不想用"，真正生效还要当前歌有封面。
+            if (_loading || _syncingCover) return;
+            RefreshCoverTintAvailability();
+        };
+        _coverWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
+        _coverWatch.Tick += (_, _) => RefreshCoverTintAvailability();
+        _coverWatch.Start();
+        RefreshCoverTintAvailability();
+
         txtColor.Text = _settings.Color;
         RebuildSwatches();
         _loading = false;
         Closed += (_, _) =>
         {
+            _coverWatch?.Stop();
             try { _settings.Write(); } catch { }
         };
+    }
+
+    /// <summary>
+    /// 「用封面颜色」能不能用：只有当前歌曲**自己有封面**时可用。没有封面时开关显示为关闭且点不动，
+    /// 但用户原本的选择（spectrum.json 里的 CoverTint）不会被改写 —— 换到有封面的歌就恢复。
+    /// </summary>
+    private void RefreshCoverTintAvailability()
+    {
+        bool available = CoverTintState.Available;
+        _syncingCover = true;
+        chkCoverTint.IsEnabled = available;
+        bool showOn = _settings.CoverTint && available;
+        if (chkCoverTint.IsChecked != showOn) chkCoverTint.IsChecked = showOn;
+        _syncingCover = false;
+
+        coverTintPanel.IsEnabled = available && _settings.CoverTint;
+        coverTintPanel.Opacity = coverTintPanel.IsEnabled ? 1.0 : 0.45;
+        txtCoverTintHint.Text = available
+            ? "取当前歌曲封面里占比较大的颜色，和上面的颜色按强度混合；切歌会平滑过渡。"
+            : "当前歌曲没有自己的封面，这一项暂时不可用（不会去采样背景图或歌单封面）。";
     }
 
     /// <summary>滑块 → 字段。范围、初值、读数文字一起带上。</summary>
@@ -221,6 +270,24 @@ public partial class SpectrumWindow : Window
         return $"offset={viewer.VerticalOffset:0}/{viewer.ScrollableHeight:0}";
     }
 
+    /// <summary>QA：滚到中段（面板透出 / 背景暗度那一组就在这儿）。</summary>
+    internal string DebugScrollMid()
+    {
+        var viewer = FindScroll(this);
+        if (viewer == null) return "no-scrollviewer";
+        viewer.ScrollToVerticalOffset(viewer.ScrollableHeight * 0.55);
+        return $"offset={viewer.VerticalOffset:0}/{viewer.ScrollableHeight:0}";
+    }
+
+    /// <summary>QA：像拖滑块一样改一次「颜色暗度」，走和用户完全相同的回调链。</summary>
+    internal string DebugSetDarkness(double value)
+    {
+        _loading = false;
+        sldDarkness.Value = value;
+        return $"slider={sldDarkness.Value:0} setting={_settings.Darkness:0} " +
+               $"color=#{_settings.ResolveColor().R:X2}{_settings.ResolveColor().G:X2}{_settings.ResolveColor().B:X2}";
+    }
+
     private static ScrollViewer? FindScroll(DependencyObject root)
     {
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
@@ -231,6 +298,15 @@ public partial class SpectrumWindow : Window
             if (found != null) return found;
         }
         return null;
+    }
+
+    /// <summary>QA：滚到「颜色」那张卡片，截图验证封面取色的开关和滑块。</summary>
+    internal string DebugShowColorCard()
+    {
+        colorCard.BringIntoView();
+        return $"coverTint={_settings.CoverTint} strength={_settings.CoverTintStrength:0.00} " +
+               $"available={CoverTintState.Available} switchEnabled={chkCoverTint.IsEnabled} " +
+               $"switchOn={chkCoverTint.IsChecked} sliderEnabled={coverTintPanel.IsEnabled}";
     }
 
     /// <summary>QA：报当前参数。</summary>

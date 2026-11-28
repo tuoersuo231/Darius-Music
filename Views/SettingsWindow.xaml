@@ -183,7 +183,7 @@
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="窗口与背景" Style="{StaticResource SectionLabel}" />
+                <TextBlock Text="窗口位置" Style="{StaticResource SectionLabel}" />
                 <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <StackPanel Margin="0,12">
@@ -196,90 +196,8 @@
                         <Border Height="1" Background="{DynamicResource HairlineBrush}" />
                         <StackPanel Margin="0,12,0,0">
                             <TextBlock Text="歌词背景" FontSize="13" />
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <RadioButton x:Name="rbBackdropCover" GroupName="backdrop" Content="跟随封面"
-                                             Foreground="{DynamicResource TextBrush}" Checked="OnBackdropModeChecked" />
-                                <RadioButton x:Name="rbBackdropImage" GroupName="backdrop" Content="自定义图片" Margin="16,0,0,0"
-                                             Foreground="{DynamicResource TextBrush}" Checked="OnBackdropModeChecked" />
-                                <RadioButton x:Name="rbBackdropColor" GroupName="backdrop" Content="纯色" Margin="16,0,0,0"
-                                             Foreground="{DynamicResource TextBrush}" Checked="OnBackdropModeChecked" />
-                                <RadioButton x:Name="rbBackdropNone" GroupName="backdrop" Content="透明" Margin="16,0,0,0"
-                                             Foreground="{DynamicResource TextBrush}" Checked="OnBackdropModeChecked" />
-                            </StackPanel>
-                            <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
-                                <Button x:Name="btnBackdropImage" Content="选择图片…" Style="{StaticResource GhostButton}"
-                                        Padding="10,4" Height="28" Click="OnPickBackdropImage" />
-                                <Button x:Name="btnBackdropColor" Width="46" Height="28" Padding="0" Margin="10,0,0,0"
-                                        Click="OnPickBackdropColor" Cursor="Hand">
-                                    <Button.Template>
-                                        <ControlTemplate TargetType="Button">
-                                            <Border x:Name="frame" CornerRadius="8" BorderThickness="1"
-                                                    BorderBrush="{DynamicResource HairlineBrush}"
-                                                    Background="{TemplateBinding Background}" />
-                                            <ControlTemplate.Triggers>
-                                                <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="frame" Property="BorderBrush" Value="{DynamicResource TextDimBrush}" />
-                                                </Trigger>
-                                            </ControlTemplate.Triggers>
-                                        </ControlTemplate>
-                                    </Button.Template>
-                                </Button>
-                                <TextBlock x:Name="txtBackdropColorHex" Text="#0E1118" Style="{StaticResource Caption}"
-                                           Margin="10,0,0,0" VerticalAlignment="Center" />
-                            </StackPanel>
-                            <ContentControl x:Name="backdropPickerHost" Margin="0,10,0,0" />
-                            <Grid Margin="0,12,0,0">
-                                <TextBlock Text="磨砂模糊" FontSize="13" />
-                                <TextBlock x:Name="txtBackdropBlur" Text="24" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldBackdropBlur" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="60" Margin="0,8,0,4" />
-                            <Grid Margin="0,10,0,0">
-                                <TextBlock Text="背景不透明度" FontSize="13" />
-                                <TextBlock x:Name="txtBackdropOpacity" Text="82%" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldBackdropOpacity" Style="{StaticResource ThinSlider}" Minimum="10" Maximum="100" Margin="0,8,0,0" />
-
-                            <Grid Margin="0,12,0,0">
-                                <TextBlock Text="背景宽度" FontSize="13" />
-                                <TextBlock x:Name="txtBackdropWidth" Text="自动" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldBackdropWidth" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="1400" Margin="0,8,0,4" />
-                            <Grid Margin="0,6,0,0">
-                                <TextBlock Text="背景高度" FontSize="13" />
-                                <TextBlock x:Name="txtBackdropHeight" Text="自动" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldBackdropHeight" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="900" Margin="0,8,0,4" />
-
-                            <Border Height="1" Background="{DynamicResource HairlineBrush}" Margin="0,12" />
-                            <Grid>
-                                <StackPanel>
-                                    <TextBlock Text="边缘渐变" FontSize="13" />
-                                </StackPanel>
-                                <CheckBox x:Name="chkBackdropFade" Style="{StaticResource Switch}" HorizontalAlignment="Right" VerticalAlignment="Center" />
-                            </Grid>
-                            <Grid Margin="0,10,0,0">
-                                <TextBlock Text="渐变强度" FontSize="13" />
-                                <TextBlock x:Name="txtFadeStrength" Text="65%" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldFadeStrength" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="100" Margin="0,8,0,4" />
-                            <Grid Margin="0,6,0,0">
-                                <TextBlock Text="渐变长度（左右）" FontSize="13" />
-                                <TextBlock x:Name="txtFadeH" Text="8%" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <!-- 左右上限 = 背景宽度的 1/7，上下上限 = 1/5（见 AppSettings.MaxFade*Percent） -->
-                            <controls:DragOnlySlider x:Name="sldFadeH" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="14.2857" Margin="0,8,0,4" />
-                            <Grid Margin="0,6,0,0">
-                                <TextBlock Text="渐变长度（上下）" FontSize="13" />
-                                <TextBlock x:Name="txtFadeV" Text="8%" HorizontalAlignment="Right" FontSize="12"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                            </Grid>
-                            <controls:DragOnlySlider x:Name="sldFadeV" Style="{StaticResource ThinSlider}" Minimum="0" Maximum="20" Margin="0,8,0,0" />
+                            <TextBlock Text="固定透明。色块 / 图片那块底板每次重画要 20–45 ms，拖动文字相关滑块会卡、屏幕边缘会闪，所以整组背景选项已移除。"
+                                       Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
                         </StackPanel>
                     </StackPanel>
                 </Border>

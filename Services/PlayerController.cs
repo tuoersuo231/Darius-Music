@@ -24,7 +24,18 @@ public sealed class PlayerController : IDisposable
     private Playlist? _activePlaylist;
     public event Action? ModeChanged;
 
-    public Song? Current { get; private set; }
+    private Song? _current;
+
+    /// <summary>当前播放的歌。setter 里顺带把「频谱跟着封面取色」的跟随目标换掉。</summary>
+    public Song? Current
+    {
+        get => _current;
+        private set
+        {
+            _current = value;
+            CoverTintState.Follow(value);
+        }
+    }
     public LyricDocument? Lyrics { get; private set; }
     public string ViewName { get; private set; } = "音乐库";
     public string ViewSubtitle { get; private set; } = "从左边选择音乐服务开始播放";

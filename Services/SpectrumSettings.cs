@@ -17,7 +17,7 @@ namespace CurrentLyrics.Services;
 public sealed class SpectrumSettings
 {
     /// <summary>关掉整条不显示，也不开 WASAPI 回环（省一点 CPU）。</summary>
-    public bool Enabled { get; set; } = true;
+    public bool Enabled { get; set; } = false;
 
     /// <summary>
     /// 只抓本程序自己的声音（进程回环），别的播放器/网页不会让频谱跳。
@@ -26,13 +26,13 @@ public sealed class SpectrumSettings
     public bool OwnAudioOnly { get; set; } = true;
 
     /// <summary>条数。24 在 1166 px 宽下每根 ~48 px 偏粗；48 每根 ~24 px 更接近皮肤。</summary>
-    public int Bars { get; set; } = 24;
+    public int Bars { get; set; } = 65;
 
     /// <summary>整条的高度（DIP）。</summary>
-    public double Height { get; set; } = 72;
+    public double Height { get; set; } = 180;
 
     /// <summary>条的颜色，#RRGGBB 或 RRGGBB。</summary>
-    public string Color { get; set; } = "#C77DFF";
+    public string Color { get; set; } = "#FFFFFF";
 
     /// <summary>最近用过的颜色（#RRGGBB），色盘里点过的会自动记到最前面。</summary>
     public List<string> RecentColors { get; set; } = new()
@@ -40,36 +40,63 @@ public sealed class SpectrumSettings
         "C77DFF", "00E5FF", "7DFF9E", "FFD166", "FF7D9C", "FFFFFF",
     };
 
+    /// <summary>
+    /// 用**当前歌曲封面**的主色当频谱颜色。只认歌曲自己的封面（内嵌图 / 侧车 jpg / 在线封面），
+    /// 绝不去采样用户自定义的背景图；当前歌没有封面时这个开关不生效（界面上显示为关闭）。
+    /// </summary>
+    public bool CoverTint { get; set; } = true;
+
+    /// <summary>取色强度 0..1：0 = 完全用上面自选的颜色，1 = 完全用封面色，中间按比例混合。</summary>
+    public double CoverTintStrength { get; set; } = 1.0;
+
+    /// <summary>
+    /// 颜色深度 0..1：往深里压多少。0 = 偏亮（L≈0.78），1 = 很深（L≈0.42），默认 0.55（稍微偏深）。
+    /// 只改明度，不动色相和彩度，所以再深也还是封面那个颜色。
+    /// </summary>
+    public double CoverTintDepth { get; set; } = 0.8;
+
+    /// <summary>
+    /// 取色偏好 0..1：0 = 面积最大的颜色赢（忠于占比），1 = 高彩度的小色块也能赢（更鲜艳）。
+    /// 默认 0.35 稍微偏向占比。改动会触发重新取色（不进旧缓存）。
+    /// </summary>
+    public double CoverTintVivid { get; set; } = 0.5;
+
+    /// <summary>
+    /// 颜色暗度 0..100：**只压频谱自己的颜色**（柱子/落点/残影），不碰背景。0 = 原色，
+    /// 100 = 全黑。白条在纯黑背景上太扎眼，默认 35% 收一档。
+    /// </summary>
+    public double Darkness { get; set; } = 15;
+
     /// <summary>条与条之间的空隙（DIP）。</summary>
-    public double Gap { get; set; } = 3;
+    public double Gap { get; set; } = 2.5;
 
     /// <summary>条的圆角半径（DIP），0 = 直角。</summary>
-    public double CornerRadius { get; set; } = 1.5;
+    public double CornerRadius { get; set; } = 0;
 
     /// <summary>整条的不透明度，0..1。</summary>
-    public double Opacity { get; set; } = 1.0;
+    public double Opacity { get; set; } = 0.9;
 
     /// <summary>
     /// 面板让出多少透明（0..80，百分比）。只在 <c>Layer=backdrop</c> 时有用：
     /// 频谱藏在面板后面，面板按这个值变半透明，柱子才透得出来。
     /// 注意：面板越透，壁纸的颜色会渗进柱子，颜色会偏；<c>overlay</c> 层不会。
     /// </summary>
-    public int PanelSeeThrough { get; set; } = 0;
+    public int PanelSeeThrough { get; set; } = 80;
 
     /// <summary>频段下限（Hz）。600 是皮肤的值；调到 60 会有明显重低音。</summary>
-    public double FreqMin { get; set; } = 600;
+    public double FreqMin { get; set; } = 370;
 
     /// <summary>频段上限（Hz）。皮肤写 10000，但流行歌到 8k 就没能量了。</summary>
-    public double FreqMax { get; set; } = 8000;
+    public double FreqMax { get; set; } = 16000;
 
     /// <summary>每往右一条的增益倍数（补偿高频天然衰减）。1.14 大约每档 +1.2 dB。</summary>
-    public double BoostPerBar { get; set; } = 1.14;
+    public double BoostPerBar { get; set; } = 1.6;
 
     /// <summary>归一化下限（dB）。低于它算 0。越小条越容易起来。</summary>
-    public double FloorDb { get; set; } = -46;
+    public double FloorDb { get; set; } = -30;
 
     /// <summary>归一化跨度（dB）。调大 → 条变矮、层次更细；调小 → 条更满、更激烈。</summary>
-    public double SpanDb { get; set; } = 26;
+    public double SpanDb { get; set; } = 30;
 
     /// <summary>
     /// 自动增益：让"当前最响的那条"自动顶到 <c>FloorDb + SpanDb*0.92</c>。
@@ -78,16 +105,16 @@ public sealed class SpectrumSettings
     public bool AutoGain { get; set; } = true;
 
     /// <summary>实心条的衰减时间（ms）。小 = 跟手，大 = 粘。</summary>
-    public double FastMs { get; set; } = 150;
+    public double FastMs { get; set; } = 300;
 
     /// <summary>残影的衰减时间（ms）。应该明显大于 FastMs。</summary>
-    public double SlowMs { get; set; } = 800;
+    public double SlowMs { get; set; } = 900;
 
     /// <summary>画不画残影（慢衰减那一截的淡色）。</summary>
     public bool Ghost { get; set; } = true;
 
     /// <summary>残影的不透明度（0..255）。</summary>
-    public int GhostAlpha { get; set; } = 70;
+    public int GhostAlpha { get; set; } = 100;
 
     /// <summary>
     /// 落点（峰值小点）：柱子顶上那根按**慢衰减**下落的小横条。
@@ -171,6 +198,7 @@ public sealed class SpectrumSettings
         Gap = double.IsNaN(Gap) || Gap < 0 ? 0 : Math.Min(40, Gap);
         CornerRadius = double.IsNaN(CornerRadius) || CornerRadius < 0 ? 0 : Math.Min(20, CornerRadius);
         Opacity = double.IsNaN(Opacity) || Opacity <= 0 ? 1 : Math.Min(1, Opacity);
+        Darkness = double.IsNaN(Darkness) ? 15 : Math.Clamp(Darkness, 0, 100);
         FreqMin = double.IsNaN(FreqMin) || FreqMin < 20 ? 600 : Math.Min(18000, FreqMin);
         FreqMax = double.IsNaN(FreqMax) || FreqMax <= FreqMin ? FreqMin + 200 : Math.Min(20000, FreqMax);
         BoostPerBar = double.IsNaN(BoostPerBar) || BoostPerBar < 1 ? 1 : Math.Min(1.6, BoostPerBar);
@@ -215,8 +243,32 @@ public sealed class SpectrumSettings
         return text.ToUpperInvariant();
     }
 
-    /// <summary>把 #RRGGBB / RRGGBB 解析成颜色；解析不了就用默认紫粉。</summary>
+    /// <summary>
+    /// 真正画柱子用的颜色：开关打开时是「封面色 × 强度 + 自选色」的混合结果（切歌会平滑过渡），
+    /// 否则就是自选色本身。灰度封面走「自选色的色相 + 封面的明度」。
+    /// </summary>
     public Color ResolveColor()
+    {
+        var fixedColor = ResolveFixedColor();
+        var resolved = CoverTint
+            ? CoverTintState.Resolve(fixedColor, CoverTintStrength, CoverTintDepth)
+            : fixedColor;
+        return Darkened(resolved);
+    }
+
+    /// <summary>把颜色按「颜色暗度」压暗（只影响频谱自己的颜色，背景不受影响）。</summary>
+    public System.Windows.Media.Color Darkened(System.Windows.Media.Color color)
+    {
+        double keep = 1 - Math.Clamp(Darkness, 0, 100) / 100.0;
+        if (keep >= 0.999) return color;
+        return System.Windows.Media.Color.FromArgb(color.A,
+            (byte)Math.Round(color.R * keep),
+            (byte)Math.Round(color.G * keep),
+            (byte)Math.Round(color.B * keep));
+    }
+
+    /// <summary>把 #RRGGBB / RRGGBB 解析成颜色；解析不了就用默认紫粉。</summary>
+    public Color ResolveFixedColor()
     {
         var text = (Color ?? "").Trim().TrimStart('#');
         if (text.Length == 6 &&

@@ -104,6 +104,13 @@
             </StackPanel>
             <StackPanel Margin="0,8,0,10">
               <Grid>
+                <TextBlock Text="颜色暗度（只压柱子/落点，不压背景）" FontSize="13" />
+                <TextBlock x:Name="txtDarkness" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource AccentBrush}" />
+              </Grid>
+              <controls:DragOnlySlider x:Name="sldDarkness" Style="{StaticResource ThinSlider}" Margin="0,6,0,0" />
+            </StackPanel>
+            <StackPanel Margin="0,8,0,10">
+              <Grid>
                 <TextBlock Text="面板透出（柱子被挡住后还能看见多少）" FontSize="13" />
                 <TextBlock x:Name="txtSeeThrough" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource AccentBrush}" />
               </Grid>
@@ -113,7 +120,7 @@
         </Border>
 
         <!-- 颜色 -->
-        <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
+        <Border x:Name="colorCard" Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
           <StackPanel>
             <Grid>
               <TextBlock Text="颜色" FontSize="13" VerticalAlignment="Center" />
@@ -121,6 +128,31 @@
             </Grid>
             <WrapPanel x:Name="swatchHost" Margin="0,10,0,0" />
             <Button x:Name="btnPickColor" Content="自选颜色…" Style="{StaticResource GhostButton}" Padding="10,3" FontSize="12" Margin="0,2,0,0" HorizontalAlignment="Left" Click="OnPickColorClick" />
+
+            <Grid Margin="0,14,0,0">
+              <StackPanel VerticalAlignment="Center" Margin="0,0,86,0">
+                <TextBlock Text="用封面颜色" FontSize="13" />
+                <TextBlock x:Name="txtCoverTintHint" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,2,0,0" />
+              </StackPanel>
+              <CheckBox x:Name="chkCoverTint" Style="{StaticResource Switch}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+            </Grid>
+            <StackPanel x:Name="coverTintPanel" Margin="0,8,0,0" IsEnabled="False" Opacity="0.45">
+              <Grid>
+                <TextBlock Text="取色强度" FontSize="13" />
+                <TextBlock x:Name="txtCoverTint" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource AccentBrush}" />
+              </Grid>
+              <controls:DragOnlySlider x:Name="sldCoverTint" Style="{StaticResource ThinSlider}" Margin="0,6,0,0" />
+              <Grid Margin="0,10,0,0">
+                <TextBlock Text="颜色深度（往深里压，不动色相）" FontSize="13" />
+                <TextBlock x:Name="txtCoverDepth" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource AccentBrush}" />
+              </Grid>
+              <controls:DragOnlySlider x:Name="sldCoverDepth" Style="{StaticResource ThinSlider}" Margin="0,6,0,0" />
+              <Grid Margin="0,10,0,0">
+                <TextBlock Text="取色权重（占比 ↔ 鲜艳）" FontSize="13" />
+                <TextBlock x:Name="txtCoverVivid" HorizontalAlignment="Right" FontSize="12" Foreground="{DynamicResource AccentBrush}" />
+              </Grid>
+              <controls:DragOnlySlider x:Name="sldCoverVivid" Style="{StaticResource ThinSlider}" Margin="0,6,0,0" />
+            </StackPanel>
           </StackPanel>
         </Border>
 

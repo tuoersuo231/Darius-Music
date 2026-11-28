@@ -778,12 +778,26 @@ public sealed class NowPlayingView : Grid
         int pad = (int)Math.Ceiling(radiusPx * 3) + 2;
         int pw = w + pad * 2, ph = h + pad * 2;
 
+        // 先把封面按固定比例铺成 w×h（这份"正片"和模糊半径无关），再把它放进更大的画布：
+        //   · 中间 (pad,pad,w,h) 画正片本身 → 不管半径怎么变，画面内容都不会跳/缩放
+        //   · 四周留白用同一张图拉伸填满，模糊之后只是边缘溢出，看不出接缝
+        // 以前是直接按 pw×ph 去铺封面，pad 随半径变化 → 取景范围跟着变，拖模糊滑块时背景像被放大。
+        var flatVisual = new DrawingVisual();
+        using (var dc = flatVisual.RenderOpen())
+            dc.DrawImage(_cover, BackdropBlur.FillRect(_cover, w, h));
+        var flat = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        flat.Render(flatVisual);
+        flat.Freeze();
+
         var baseVisual = new DrawingVisual();
         using (var dc = baseVisual.RenderOpen())
-            dc.DrawImage(_cover, BackdropBlur.FillRect(_cover, pw, ph));
-        var flat = new RenderTargetBitmap(pw, ph, 96, 96, PixelFormats.Pbgra32);
-        flat.Render(baseVisual);
-        flat.Freeze();
+        {
+            dc.DrawImage(flat, new Rect(0, 0, pw, ph));                 // 边缘溢出，仅供模糊采样
+            dc.DrawImage(flat, new Rect(pad, pad, w, h));               // 真正的画面
+        }
+        var padded = new RenderTargetBitmap(pw, ph, 96, 96, PixelFormats.Pbgra32);
+        padded.Render(baseVisual);
+        padded.Freeze();
 
         var blurredVisual = new DrawingVisual
         {
@@ -792,12 +806,12 @@ public sealed class NowPlayingView : Grid
                 : null,
         };
         using (var dc = blurredVisual.RenderOpen())
-            dc.DrawImage(flat, new Rect(0, 0, pw, ph));
-        var padded = new RenderTargetBitmap(pw, ph, 96, 96, PixelFormats.Pbgra32);
-        padded.Render(blurredVisual);
-        padded.Freeze();
+            dc.DrawImage(padded, new Rect(0, 0, pw, ph));
+        var blurredBitmap = new RenderTargetBitmap(pw, ph, 96, 96, PixelFormats.Pbgra32);
+        blurredBitmap.Render(blurredVisual);
+        blurredBitmap.Freeze();
 
-        var blurred = new CroppedBitmap(padded, new Int32Rect(pad, pad, w, h));
+        var blurred = new CroppedBitmap(blurredBitmap, new Int32Rect(pad, pad, w, h));
         blurred.Freeze();
 
         _blurred = blurred;

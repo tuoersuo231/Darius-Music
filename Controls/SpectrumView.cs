@@ -80,6 +80,10 @@ public sealed class SpectrumView : FrameworkElement
     /// 参数被设置窗口改过之后调这个：服务重新分配缓冲、所有活着的控件马上按新参数重画。
     /// 不用重启 —— 「频谱设置」里拖滑块就是走这条路。
     /// </summary>
+    /// <summary>QA：采集服务到底起没起来。stopped 时柱子必然是 0（只是控件显示了）。</summary>
+    internal static string DebugServiceState =>
+        _shared == null ? "none" : (_shared.Running ? "running" : "stopped");
+
     public static void RefreshAll()
     {
         var options = SpectrumOptions.Current;
@@ -99,6 +103,9 @@ public sealed class SpectrumView : FrameworkElement
         bool wanted = options.Enabled && (!OnlyInBackdrop || options.IsBackdrop);
         Visibility = wanted ? Visibility.Visible : Visibility.Collapsed;
         if (!wanted) return;
+        // 设置窗口里刚勾上「启用频谱」时，服务在启动那次因为 Enabled=false 根本没开始抓音频；
+        // 只把控件显示出来，柱子会一直是 0（用户：进设置里打开，居然显示不出来）。Start 是幂等的。
+        _service.Start();
         double targetHeight = Math.Max(8, options.Height);
         if (double.IsNaN(Height) || Math.Abs(Height - targetHeight) > 0.5) Height = targetHeight;
         // 透明度不再交给控件级 Opacity：那样会连颜色一起和底色混（用户：颜色变了）。
@@ -193,8 +200,9 @@ public sealed class SpectrumView : FrameworkElement
             _cachedGhostAlpha = ghostAlpha;
             _ghost = Freeze(Color.FromArgb((byte)Math.Round(ghostAlpha / 255.0 * alpha * 255), drawn.R, drawn.G, drawn.B));
         }
-        // 落点要比柱子实一点，否则调低透明度之后它就糊在残影里看不见了。
-        double peakAlpha = Math.Clamp(Math.Max(alpha, 0.9), 0.05, 1);
+        // 落点跟柱子用同一个透明度：以前为了"落点别糊在残影里"给它留了 0.9 的下限，
+        // 结果把整体透明度拉低时柱子淡了、小点还很扎眼（用户反馈）。
+        double peakAlpha = alpha;
         Color peakDrawn = Unmix(color, panel, peakAlpha);
         if (_peak == null || peakDrawn != _cachedPeak || peakAlpha != _cachedPeakAlpha)
         {

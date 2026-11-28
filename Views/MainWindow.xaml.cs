@@ -2537,6 +2537,12 @@ public partial class MainWindow : Window
         return $"scrim={_settings.ThemeScrim:0} opacity={themeScrim?.Opacity:0.00}";
     }
 
+    /// <summary>QA：背景暗度这条链路的实际状态（opacity / 已应用值 / 背景图尺寸）。</summary>
+    internal string DebugScrimState =>
+        $"opacity={themeScrim?.Opacity:0.000} applied={_themeScrimApplied:0.000} " +
+        $"opacityLayer={themeBackdrop.Opacity:0.000} src={(themeImage.Source as BitmapSource)?.PixelWidth ?? 0} " +
+        $"setting={_settings.ThemeScrim:0} surface={_settings.ThemeSurface} image='{_settings.ThemeImage}'";
+
     /// <summary>QA：让外部构造的窗口也能走主窗口的设置回调。</summary>
     internal void DebugApplySettings(AppSettings settings) => ApplySettings(settings);
 
@@ -2708,7 +2714,7 @@ public partial class MainWindow : Window
             _appearanceWindow.Activate();
             return;
         }
-        _appearanceWindow = new AppearanceWindow(_settings, ApplySettings, ApplyAppearance) { Owner = this };
+        _appearanceWindow = new AppearanceWindow(_settings, ApplySettings, ApplyAppearance, ApplyThemeBackdrop) { Owner = this };
         _appearanceWindow.Closed += (_, _) => _appearanceWindow = null;
         _appearanceWindow.Show();
     }
@@ -2753,9 +2759,9 @@ public partial class MainWindow : Window
     private DispatcherTimer? _settingsSaveTimer;
     private string _themeSignature = "";
 
-    private void ApplySettings(AppSettings settings)
+    /// <summary>停手 400 ms 才写盘：拖滑条时每帧写一次 config 会卡。</summary>
+    private void ScheduleSettingsSave()
     {
-        // 拖动设置里的滑条会连续调用这里；写盘放到停手之后，配色只在真的变了才重建。
         if (_settingsSaveTimer == null)
         {
             _settingsSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
@@ -2767,6 +2773,11 @@ public partial class MainWindow : Window
         }
         _settingsSaveTimer.Stop();
         _settingsSaveTimer.Start();
+    }
+
+    private void ApplySettings(AppSettings settings)
+    {
+        ScheduleSettingsSave();
 
         SetLyricsCheckbox(settings.Enabled);
         if (settings.Enabled) ShowDesktopLyrics();
@@ -2775,7 +2786,10 @@ public partial class MainWindow : Window
         _nowPlayingView?.RefreshFromSettings();
         // The 下载与存储 window edits the cookie/quality too, so the API client has to follow it.
         ApplyNeteaseSettings();
-        string signature = $"{settings.ThemeImage}|{settings.ThemeAccent}|{settings.ThemeSurface}|{settings.ThemeOpacity:0.##}|{settings.ThemeScrim:0.##}|{Services.SpectrumOptions.Current.Layer}|{Services.SpectrumOptions.Current.PanelSeeThrough}";
+        // 背景不透明度 / 背景暗度**不在签名里**：它们只改一层 alpha。放进签名的话拖一下就要重跑整套
+        // 配色（换 Background、换全部画刷、重写图片尺寸），分层窗口每帧重画整块屏幕 —— 用户看到的
+        // 就是「调背景暗度时整个屏幕在闪」。这两个值走下面的 ApplyThemeBackdrop()。
+        string signature = $"{settings.ThemeImage}|{settings.ThemeAccent}|{settings.ThemeSurface}|{Services.SpectrumOptions.Current.Layer}|{Services.SpectrumOptions.Current.PanelSeeThrough}";
         if (signature != _themeSignature)
         {
             _themeSignature = signature;
@@ -2784,10 +2798,57 @@ public partial class MainWindow : Window
         // 背景磨砂不在上面那个签名里（重排配色不需要跟着重跑），但它只能靠 ApplyAppearance 落到
         // themeImage.Effect 上 —— 以前这里什么都不做，所以磨砂滑块拖到底也没反应。
         if (Math.Abs(settings.ThemeBlur - _themeBlurApplied) > 0.01) ApplyThemeBlur();
+        ApplyThemeBackdrop();
         UpdateOverlayForFocus();
     }
 
     private double _themeBlurApplied = double.NaN;
+    private double _themeScrimApplied = double.NaN;
+    private double _themeOpacityApplied = double.NaN;
+
+    /// <summary>
+    /// 背景不透明度 + 背景暗度：只动两层 alpha，再顺手复核一次文字颜色。拖动时每帧都走这里，
+    /// 成本是两次属性赋值，不会碰到配色表和窗口 Background。
+    /// </summary>
+    internal void ApplyThemeBackdrop()
+    {
+        double opacity = Math.Clamp(_settings.ThemeOpacity, 0, 100) / 100.0;
+        bool changed = false;
+        // NaN != NaN：初值是 NaN，比较永远是 false —— 那样启动时这一整段都不会执行（暗度要等
+        // 动一下滑块才生效）。所以先判 NaN。
+        if (double.IsNaN(_themeOpacityApplied) || Math.Abs(opacity - _themeOpacityApplied) > 0.002)
+        {
+            _themeOpacityApplied = opacity;
+            themeBackdrop.Opacity = opacity;
+            changed = true;
+        }
+        // 背景暗度只压**封面背景**：纯色和透明下它不是「把颜色调暗」的开关，用户要的是
+        // 「有封面时才压一层黑」——没图就彻底不画。
+        double scrim = themeImage.Source != null ? Math.Clamp(_settings.ThemeScrim, 0, 100) / 100.0 : 0;
+        if (double.IsNaN(_themeScrimApplied) || Math.Abs(scrim - _themeScrimApplied) > 0.002)
+        {
+            _themeScrimApplied = scrim;
+            if (themeScrim != null) themeScrim.Opacity = scrim;
+            changed = true;
+        }
+        if (changed) UpdatePictureInk();
+        ScheduleSettingsSave();
+    }
+
+    /// <summary>
+    /// 本窗口的文字颜色。有背景图 → 按图（含面板 alpha、不透明度、背景暗度）算；
+    /// 透明背景又没有图 → 字直接浮在桌面上，一律白字。
+    /// </summary>
+    private void UpdatePictureInk()
+    {
+        string raw = (_settings.ThemeImage ?? "").Trim();
+        bool picture = _coverBackdropOverride ||
+                       string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase) ||
+                       (raw.Length > 0 && System.IO.File.Exists(raw));
+        var bitmap = picture ? themeImage.Source as BitmapSource : null;
+        Services.Palette.ApplyPictureInk(this, _settings.ThemeSurface, Services.Palette.LastPlate,
+            bitmap != null ? BackdropLumForPalette(bitmap) : double.NaN);
+    }
 
     /// <summary>Frosting of the backdrop image, 0..60 px. Cheap on its own: only the blurred element's
     /// effect changes, so a slider drag does not re-run the palette.</summary>
@@ -2867,6 +2928,19 @@ public partial class MainWindow : Window
                          string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase);
         string path = !coverMode && raw.Length > 0 && System.IO.File.Exists(raw) ? raw : "";
         bool photo = coverMode || path.Length > 0;
+        // The picture has to be resolved *before* the palette: the ink colour is chosen from what is
+        // actually behind the text, and with 背景色=透明 the panels paint nothing at all — the photo is
+        // then the whole background (user: 背景较深时字体要变白，不然看不清).
+        if (coverMode)
+        {
+            _themeImagePath = null;
+            SetThemeImage(_player.Current?.Cover);
+        }
+        else if (path != _themeImagePath)
+        {
+            _themeImagePath = path;
+            SetThemeImage(path.Length == 0 ? null : LoadBitmap(path));
+        }
         // 频谱永远夹在壁纸和面板之间（1.3.17）：不许挡 UI，也不看背景色/背景图。被挡住时靠「面板透出」让出透明。
         // 频谱在壁纸层时，面板必须让出透明，否则柱子一根都透不出来（0..80 由「面板透出」控制）。
         byte cap = 0xFF;
@@ -2894,19 +2968,15 @@ public partial class MainWindow : Window
 
         double opacity = Math.Clamp(_settings.ThemeOpacity, 0, 100) / 100.0;
         themeBackdrop.Opacity = opacity;
+        _themeOpacityApplied = opacity;
         // 背景暗度：和播放页的「背景暗度」一样，就是一层黑压在壁纸上。
-        if (themeScrim != null) themeScrim.Opacity = Math.Clamp(_settings.ThemeScrim, 0, 100) / 100.0;
-
-        if (coverMode)
-        {
-            _themeImagePath = null;
-            SetThemeImage(_player.Current?.Cover);
-        }
-        else if (path != _themeImagePath)
-        {
-            _themeImagePath = path;
-            SetThemeImage(path.Length == 0 ? null : LoadBitmap(path));
-        }
+        // 只有真在显示封面/背景图时才铺这层黑；纯色、透明一律不画（用户要求）。
+        // 注意判据是 **主题图有没有位图**，不是「背景图模式是不是跟随封面」：跟随封面但还没播放
+        // 时 photo=true、位图是 null，那时铺黑就等于给整个窗口盖一层纱（用户：启动那一刻暗度生效了）。
+        _themeScrimApplied = themeImage.Source != null ? Math.Clamp(_settings.ThemeScrim, 0, 100) / 100.0 : 0;
+        if (themeScrim != null) themeScrim.Opacity = _themeScrimApplied;
+        // 文字颜色只在这一个窗口里改：其他窗口（设置/频谱/菜单）自己画浅色面板，跟着 背景色 才对。
+        UpdatePictureInk();
 
         double blur = Math.Clamp(_settings.ThemeBlur, 0, 60);
         themeImage.Effect = blur > 0.5
@@ -2924,12 +2994,30 @@ public partial class MainWindow : Window
             System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
+    /// <summary>
+    /// What the panels are actually composited over when a picture is the backdrop: the photo's own
+    /// luminance, mixed with the window wash by 背景不透明度 and darkened by 背景暗度 (that scrim is a
+    /// plain black layer at <c>ThemeScrim</c>%). Passed to <see cref="Services.Palette.Apply"/> so the
+    /// text can flip to white on a dark picture instead of staying on the colour-picker's ink.
+    /// </summary>
+    private double BackdropLumForPalette(BitmapSource? image)
+    {
+        double lum = Services.Palette.BackdropLuminance(image);
+        double opacity = Math.Clamp(_settings.ThemeOpacity, 0, 100) / 100.0;
+        var surface = Services.Palette.Parse(
+            Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface));
+        lum = lum * opacity + Services.Palette.RelativeLuminance(surface) * (1 - opacity);
+        return lum * (1 - Math.Clamp(_settings.ThemeScrim, 0, 100) / 100.0);
+    }
+
     /// <summary>Song-cover backdrops change with the track, so this runs on every track change.</summary>
     private void RefreshCoverBackdrop()
     {
         if (!string.Equals((_settings.ThemeImage ?? "").Trim(), Services.Palette.CoverToken,
                 StringComparison.OrdinalIgnoreCase)) return;
         SetThemeImage(_player.Current?.Cover);
+        // A new cover is a new brightness: re-run the palette so the ink follows the picture.
+        ApplyAppearance();
     }
 
     private BitmapSource? _themeCover;
@@ -2939,6 +3027,9 @@ public partial class MainWindow : Window
         if (ReferenceEquals(_themeCover, source) && themeImage.Source == source) return;
         _themeCover = source;
         themeImage.Source = source;
+        // 背景暗度只在有图时才有意义：图是异步到的（封面要等网络/解码），所以每次拿到图都
+        // 重新走一遍这段，否则启动时保存的暗度要等到动一下滑块才生效。
+        ApplyThemeBackdrop();
         // The cover-mode backdrop arrives *after* layout (it is loaded from disk / the network), so the
         // geometry pass in ApplyAppearance always bailed with "no-src" and the image kept whatever size
         // the previous track had. Re-run it here once the bitmap actually exists.
