@@ -54,26 +54,32 @@ public static class Elevation
         }
     }
 
+    /// <summary>提权重开时真正要 runas 的那个 exe：老布局是启动器，其它情况是自己。</summary>
+    public static string? RestartTarget => LauncherPath ?? Environment.ProcessPath;
+
     /// <summary>
     /// 用启动器以管理员权限重开。成功返回 true（调用方应当立刻退出本进程），失败返回 false 并给出
     /// 一句可以直接显示的原因（例如用户在 UAC 对话框上点了「否」）。
+    /// 1.3.24：1.3.18 起已经没有「启动器 + versions」这套了，绿色版和安装版的 exe 就是自己，
+    /// 所以找不到启动器时直接 runas 重启自身；只有老布局才走启动器。
     /// </summary>
     public static bool TryRestartElevated(out string error)
     {
         error = "";
-        var launcher = LauncherPath;
-        if (launcher == null)
+        var target = RestartTarget;
+        if (string.IsNullOrEmpty(target) || !File.Exists(target))
         {
-            error = "这里是开发目录，没有启动器可以提权重开。";
+            error = "找不到自己的 exe，没法提权重开。";
             return false;
         }
         try
         {
-            var info = new ProcessStartInfo(launcher)
+            var info = new ProcessStartInfo(target)
             {
                 UseShellExecute = true,     // runas 只能走 ShellExecute
                 Verb = "runas",
-                WorkingDirectory = Path.GetDirectoryName(launcher) ?? "",
+                // 绿色版靠 portable.txt 认数据目录，工作目录必须指回程序所在目录。
+                WorkingDirectory = Path.GetDirectoryName(target) ?? "",
             };
             if (Process.Start(info) == null)
             {

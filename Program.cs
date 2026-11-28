@@ -496,6 +496,8 @@ public static class Program
                 $"process={Environment.ProcessPath}",
                 $"elevated={Services.Elevation.IsElevated}",
                 $"launcher={Services.Elevation.LauncherPath ?? "(none)"}",
+                $"self={Environment.ProcessPath}",
+                $"restartTarget={Services.Elevation.RestartTarget ?? "(none)"}",
                 $"dataDir={Services.AppPaths.DataDir}",
                 $"runElevatedSetting={settings.RunElevated}",
             };
