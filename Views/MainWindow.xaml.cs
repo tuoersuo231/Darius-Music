@@ -2731,7 +2731,7 @@ public partial class MainWindow : Window
             _spectrumWindow.Activate();
             return;
         }
-        _spectrumWindow = new SpectrumWindow(RefreshSpectrumPlacement) { Owner = this };
+        _spectrumWindow = new SpectrumWindow(RefreshSpectrumPlacement, _player) { Owner = this };
         _spectrumWindow.Closed += (_, _) => _spectrumWindow = null;
         _spectrumWindow.Show();
     }
@@ -2827,7 +2827,7 @@ public partial class MainWindow : Window
         // 背景不透明度 / 背景暗度**不在签名里**：它们只改一层 alpha。放进签名的话拖一下就要重跑整套
         // 配色（换 Background、换全部画刷、重写图片尺寸），分层窗口每帧重画整块屏幕 —— 用户看到的
         // 就是「调背景暗度时整个屏幕在闪」。这两个值走下面的 ApplyThemeBackdrop()。
-        string signature = $"{settings.ThemeImage}|{settings.ThemeAccent}|{settings.ThemeSurface}|{Services.SpectrumOptions.Current.Layer}|{Services.SpectrumOptions.Current.PanelSeeThrough}";
+        string signature = $"{settings.ThemeImage}|{settings.ThemeAccent}|{settings.ThemeSurface}|{Services.SpectrumOptions.Global.Layer}|{Services.SpectrumOptions.Global.PanelSeeThrough}";
         if (signature != _themeSignature)
         {
             _themeSignature = signature;
@@ -2984,7 +2984,7 @@ public partial class MainWindow : Window
         byte cap = 0xFF;
         if (Services.SpectrumOptions.Current.IsBackdrop)
         {
-            int see = Math.Clamp(Services.SpectrumOptions.Current.PanelSeeThrough, 0, 80);
+            int see = Math.Clamp(Services.SpectrumOptions.Global.PanelSeeThrough, 0, 80);
             cap = (byte)Math.Round(255.0 * (100 - see) / 100.0);
         }
         Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, cap);

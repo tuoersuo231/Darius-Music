@@ -6539,7 +6539,7 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
         // QA: 频谱设置窗 —— 打开、截图，再实时改一次高度，确认主窗口的条子跟着变（不重启）。
         if (args.Contains("--spectrum-shot"))
         {
-            var spectrumWindow = new Views.SpectrumWindow(main.RefreshSpectrumPlacement) { Owner = main };
+            var spectrumWindow = new Views.SpectrumWindow(main.RefreshSpectrumPlacement, controller) { Owner = main };
             spectrumWindow.Show();
             for (int i = 0; i < 10; i++) Pump(app, 80);
             Save(spectrumWindow, Path.Combine(dir, "spectrum-window.png"));
@@ -6593,7 +6593,126 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             for (int i = 0; i < 4; i++) Pump(app, 60);
         }
 
+        // QA: 逐曲频谱（1.3.34）—— 造两条假音轨，写单曲配置，验证切歌解析 + 四层页面截图。
+        if (args.Contains("--per-song-qa"))
+        {
+            var perLines = new List<string>();
+            string qaAudio = Path.Combine(Services.AppPaths.DataDir, "qa-audio");
+            Directory.CreateDirectory(qaAudio);
+
+            // 0.8 秒的静音 WAV：够 TagReader 认出是音频、够 File.Exists 为真。
+            void WriteWav(string path)
+            {
+                int rate = 8000, samples = 6400;
+                var bytes = new byte[44 + samples * 2];
+                var ascii = System.Text.Encoding.ASCII;
+                void TagAt(int offset, string tag) => ascii.GetBytes(tag).CopyTo(bytes, offset);
+                void IntAt(int offset, int value) => BitConverter.GetBytes(value).CopyTo(bytes, offset);
+                TagAt(0, "RIFF"); IntAt(4, bytes.Length - 8); TagAt(8, "WAVE"); TagAt(12, "fmt ");
+                IntAt(16, 16); IntAt(20, 1); IntAt(22, 1); IntAt(24, rate);
+                IntAt(28, rate * 2); IntAt(32, 2); IntAt(34, 16); TagAt(36, "data");
+                IntAt(40, samples * 2);
+                File.WriteAllBytes(path, bytes);
+            }
+
+            string wavA = Path.Combine(qaAudio, "QA 测试曲 A.wav");
+            string wavB = Path.Combine(qaAudio, "QA 测试曲 B.wav");
+            string gone = Path.Combine(qaAudio, "已经删掉的歌.wav");
+            WriteWav(wavA);
+            WriteWav(wavB);
+            try { File.Delete(gone); } catch { }
+
+            var perPlaylist = controller.Playlists.FirstOrDefault(p => p.Name == "QA 逐曲频谱")
+                              ?? controller.CreatePlaylist("QA 逐曲频谱");
+            perPlaylist.Songs.Clear();
+            perPlaylist.Songs.Add(wavA);
+            perPlaylist.Songs.Add(wavB);
+            perPlaylist.Songs.Add(gone);
+            controller.RefreshPlaylistCounts();
+            Services.PlaylistStore.Save(controller.Playlists);
+
+            var songA = Services.TagReader.Read(wavA);
+            var songB = Services.TagReader.Read(wavB);
+            var ghost = new Models.Song { Source = Models.SongSource.Local, Path = gone };
+
+            var global = Services.SpectrumOptions.Global;
+            // 上一轮留下的档案有没有读回来（验证启动读取 + 进程重启后的持久化）。
+            perLines.Add($"loaded count={Services.PerSongSpectrumStore.Count} " +
+                         $"A.bars={Services.PerSongSpectrumStore.Get(Services.PerSongSpectrumStore.KeyFor(wavA))?.Settings?.Bars} " +
+                         $"A.on={Services.PerSongSpectrumStore.Get(Services.PerSongSpectrumStore.KeyFor(wavA))?.Enabled}");
+            perLines.Add($"global bars={global.Bars} height={global.Height:0} color={global.Color} " +
+                         $"enabled={global.Enabled} ownAudio={global.OwnAudioOnly}");
+
+            // ① 给 A 单独一套：条数 20、高 90、红。再切 B，看是不是回到全局。
+            var entryA = Services.PerSongSpectrumStore.Ensure(songA);
+            entryA.Enabled = true;
+            entryA.Settings!.Bars = 20;
+            entryA.Settings.Height = 90;
+            entryA.Settings.Color = "#FF6B6B";
+            entryA.Settings.PanelSeeThrough = 0;      // 故意填个会被全局覆盖的值
+            Services.PerSongSpectrumStore.Touch(entryA);
+            Services.PerSongSpectrumStore.Save();
+
+            controller.DebugSetCurrent(songA);
+            var live = Services.SpectrumOptions.Current;
+            perLines.Add($"switch->A bars={live.Bars} h={live.Height:0} color={live.Color} " +
+                         $"see={live.PanelSeeThrough}(全局 {global.PanelSeeThrough}) " +
+                         $"own={live.OwnAudioOnly} enabled={live.Enabled}");
+
+            controller.DebugSetCurrent(songB);
+            live = Services.SpectrumOptions.Current;
+            perLines.Add($"switch->B bars={live.Bars} h={live.Height:0} color={live.Color}（应等于全局）");
+
+            // ② 关掉 A 的开关：配置要留着，但生效参数回到全局。
+            entryA.Enabled = false;
+            Services.PerSongSpectrumStore.Save();
+            controller.DebugSetCurrent(null);
+            controller.DebugSetCurrent(songA);
+            live = Services.SpectrumOptions.Current;
+            perLines.Add($"A off bars={live.Bars} h={live.Height:0} " +
+                         $"kept={Services.PerSongSpectrumStore.Get(songA)?.Settings?.Bars}");
+            entryA.Enabled = true;
+            Services.PerSongSpectrumStore.Save();
+
+            // ③ 失效条目：文件不在了也留着配置。
+            var ghostEntry = Services.PerSongSpectrumStore.Ensure(ghost);
+            ghostEntry.Enabled = false;
+            ghostEntry.Name = "已经删掉的歌";
+            Services.PerSongSpectrumStore.Touch(ghostEntry);
+            Services.PerSongSpectrumStore.Save();
+            perLines.Add($"store count={Services.PerSongSpectrumStore.Count} " +
+                         $"enabled={Services.PerSongSpectrumStore.EnabledCount} file={Services.PerSongSpectrumStore.FilePath}");
+
+            // ④ 四层页面截图。
+            var perWindow = new Views.SpectrumWindow(main.RefreshSpectrumPlacement, controller) { Owner = main };
+            perWindow.Show();
+            for (int i = 0; i < 10; i++) Pump(app, 80);
+            Save(perWindow, Path.Combine(dir, "per-song-global.png"));
+            perLines.Add("songlist: " + perWindow.DebugOpenSongList());
+            for (int i = 0; i < 8; i++) Pump(app, 80);
+            Save(perWindow, Path.Combine(dir, "per-song-list.png"));
+            perLines.Add("playlist: " + perWindow.DebugOpenFirstPlaylist());
+            for (int i = 0; i < 10; i++) Pump(app, 80);
+            Save(perWindow, Path.Combine(dir, "per-song-playlist.png"));
+            perLines.Add("song page (B 还没配过): " + perWindow.DebugOpenSongPage(1));
+            for (int i = 0; i < 10; i++) Pump(app, 80);
+            Save(perWindow, Path.Combine(dir, "per-song-song-off.png"));
+            perLines.Add("toggle: " + perWindow.DebugToggleSong(1, true));
+            // 开关之后是 Deferred 重画（DispatcherPriority.Background），Pump() 那种"Invoke 到 Render
+            // 优先级"的泵不会跑到 Background，必须用真帧把队列排空。
+            for (int i = 0; i < 8; i++) PumpFrames(60);
+            perLines.Add("after toggle: " + perWindow.DebugPageState());
+            Save(perWindow, Path.Combine(dir, "per-song-song.png"));
+            perWindow.Close();
+            for (int i = 0; i < 4; i++) Pump(app, 60);
+
+            try { File.WriteAllLines(Path.Combine(dir, "per-song-qa.txt"), perLines); }
+            catch (Exception ex) { Console.Error.WriteLine("per-song report failed: " + ex.Message); }
+        }
+
         // QA: 量化分段（原版「段落」）+ 落点小点。柱子数据钉死，不依赖声音，截图后量像素。
+
+
         if (args.Contains("--spectrum-peak"))
         {
             var specOptions = Services.SpectrumOptions.Current;

@@ -34,6 +34,9 @@ public sealed class PlayerController : IDisposable
         {
             _current = value;
             CoverTintState.Follow(value);
+            // 逐曲频谱：先把"这首歌该用哪套参数"算完，再通知控件重画 —— 顺序反了会有一帧
+            // 上半截是上一首的参数、下半截是这一首的。
+            if (SpectrumOptions.ApplyFor(value)) Controls.SpectrumView.RefreshAll();
         }
     }
     public LyricDocument? Lyrics { get; private set; }
@@ -102,6 +105,9 @@ public sealed class PlayerController : IDisposable
         }
         RefreshPlaylistCounts();
     }
+
+    /// <summary>QA：把 Current 指到某首歌（不走播放），用来验证逐曲频谱的解析顺序。</summary>
+    internal void DebugSetCurrent(Song? song) => Current = song;
 
     /// <summary>Recomputes how many of each playlist's paths still exist, so the sidebar count and
     /// the list agree (a playlist can hold paths whose file was moved or deleted).</summary>

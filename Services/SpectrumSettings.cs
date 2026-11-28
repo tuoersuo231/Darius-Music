@@ -190,9 +190,24 @@ public sealed class SpectrumSettings
         catch { }
     }
 
-    /// <summary>手改过的文件可能填 0、负数、NaN —— 夹一下，别让界面算出空数组或 0 高度。</summary>
-    private SpectrumSettings Sanitized()
+    /// <summary>深拷贝一份（逐曲设置要"此刻正在生效的那份"当起点，不能共享同一个对象）。</summary>
+    public SpectrumSettings Clone()
     {
+        try
+        {
+            var copy = JsonSerializer.Deserialize<SpectrumSettings>(JsonSerializer.Serialize(this, Json), Json);
+            if (copy != null) return copy;
+        }
+        catch { }
+        return new SpectrumSettings();
+    }
+
+    /// <summary>手改过的文件可能填 0、负数、NaN —— 夹一下，别让界面算出空数组或 0 高度。</summary>
+    internal SpectrumSettings Sanitized()
+    {
+        // 1.3.34 起「只响应本程序的声音」是锁定项：用户不能再关掉它（界面上的开关已删除），
+        // 老配置里写着 false 的直接纠正成 true。
+        OwnAudioOnly = true;
         Bars = Math.Clamp(Bars <= 0 ? 24 : Bars, 4, 128);
         Height = double.IsNaN(Height) || Height < 8 ? 72 : Math.Min(2000, Height);
         Gap = double.IsNaN(Gap) || Gap < 0 ? 0 : Math.Min(40, Gap);
@@ -283,7 +298,17 @@ public sealed class SpectrumSettings
 /// <summary>当前生效的那一份。AppSettings.Load() 之后填进来，控件和服务都读这里。</summary>
 public static class SpectrumOptions
 {
-    public static SpectrumSettings Current { get; set; } = new();
+    /// <summary>
+    /// 全局那一份（<c>data\spectrum.json</c>）。「频谱设置」窗口改的就是它。
+    /// 逐曲设置打开时，<see cref="Current"/> 会指向这一份的**副本**，这里保持原样。
+    /// </summary>
+    public static SpectrumSettings Global { get; private set; } = new();
+
+    /// <summary>
+    /// 此刻真正生效的那份：当前歌有单独配置并且开着 → 那份；否则就是 <see cref="Global"/>。
+    /// 所有画柱子的地方都读这一个名字，所以逐曲功能不需要改调用方。
+    /// </summary>
+    public static SpectrumSettings Current { get; private set; } = Global;
 
     /// <summary>
     /// 频谱该夹在壁纸和面板之间吗？**永远是 true**（1.3.17 起）：
@@ -291,4 +316,41 @@ public static class SpectrumOptions
     /// 柱子被面板挡住时靠「面板透出」让面板让一点透明。
     /// </summary>
     public const bool Backdrop = true;
+
+    /// <summary>启动时读两份配置：全局 + 逐曲。</summary>
+    public static void Load()
+    {
+        Global = SpectrumSettings.Load();
+        Current = Global;
+        PerSongSpectrumStore.Load();
+    }
+
+    /// <summary>
+    /// 按一首歌算出该用哪份参数。单曲那份是**完整快照**，但有三项永远跟着全局走：
+    /// 面板透出会重排整个窗口配色，「只响应本程序的声音」已经锁死，层级是自动判断的；
+    /// 最近用过的颜色是公共调色板，也共用。
+    /// </summary>
+    public static SpectrumSettings Resolve(Models.Song? song)
+    {
+        var global = Global ??= new SpectrumSettings();
+        var entry = PerSongSpectrumStore.Get(song);
+        if (entry == null || !entry.Enabled || entry.Settings == null) return global;
+
+        var copy = entry.Settings.Clone();
+        copy.Enabled = true;                     // 单曲开着 = 这首歌要显示频谱（不看全局那个开关）
+        copy.OwnAudioOnly = true;                // 锁定全局
+        copy.PanelSeeThrough = global.PanelSeeThrough;
+        copy.Layer = global.Layer;
+        copy.RecentColors = global.RecentColors;  // 调色板不分歌
+        return copy;
+    }
+
+    /// <summary>切歌时调：重新算 <see cref="Current"/>。返回 true 表示生效参数变了（需要重画）。</summary>
+    public static bool ApplyFor(Models.Song? song)
+    {
+        var next = Resolve(song);
+        if (ReferenceEquals(next, Current)) return false;
+        Current = next;
+        return true;
+    }
 }

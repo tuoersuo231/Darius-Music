@@ -377,7 +377,8 @@ public static class SettingsStore
         }
         // 频谱参数放在独立的 data\spectrum.json 里（不是本文件的节点）：那份是给人手改的，
         // 混在几百行设置里没人找得到。第一次运行会自动写一份默认值。
-        SpectrumOptions.Current = SpectrumSettings.Load();
+        // 1.3.34 起还要读 data\spectrum-per-song.json（逐曲设置）并挂到 SpectrumOptions.Load 里。
+        SpectrumOptions.Load();
         return settings;
     }
 
