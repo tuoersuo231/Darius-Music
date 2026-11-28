@@ -48,6 +48,9 @@ public partial class MainWindow : Window
         if (_glassMode) EnterGlassMode();
 
         _player.StateChanged += OnStateChanged;
+        // 空格 = 播放/暂停。走窗口自己的 PreviewKeyDown，所以只有本程序在前台时才生效，
+        // 也不占用全局热键（用户：当程序在前台时按空格暂停/播放，仅限最前台，不开放选项）。
+        PreviewKeyDown += OnSpacePreviewKeyDown;
         // RegisterHotKey needs a real HWND, so the global chords are (re)applied as soon as the handle
         // exists — OnLoaded also calls ApplyHotkeys(), which is idempotent.
         SourceInitialized += (_, _) =>
@@ -317,6 +320,20 @@ public partial class MainWindow : Window
         };
         _hotkeys.Apply(map);
         return _hotkeys.Failed.ToList();
+    }
+
+    /// <summary>
+    /// 空格键：暂停 / 继续。只在窗口级生效（程序不在前台时收不到，所以不会像全局热键那样抢别的程序），
+    /// 搜索框和下拉框有焦点时不拦——那里空格得能正常输入；按住不重复切换。
+    /// </summary>
+    private void OnSpacePreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Space || e.IsRepeat) return;
+        if (Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase) return;
+        if (Keyboard.FocusedElement is System.Windows.Controls.PasswordBox) return;
+        if (Keyboard.FocusedElement is System.Windows.Controls.ComboBox) return;
+        e.Handled = true;
+        _player.Toggle();
     }
 
     /// <summary>One place where a hotkey turns into the same call a button would make.</summary>
@@ -2536,6 +2553,27 @@ public partial class MainWindow : Window
         ApplySettings(_settings);
         return $"scrim={_settings.ThemeScrim:0} opacity={themeScrim?.Opacity:0.00}";
     }
+
+    /// <summary>QA：像按「清除」那样清掉一个快捷键，走真正的保存路径。</summary>
+    internal void DebugClearHotkey(HotkeyAction action)
+    {
+        switch (action)
+        {
+            case HotkeyAction.AboveApps: _settings.KeyAboveApps = ""; break;
+            case HotkeyAction.ToggleLyrics: _settings.KeyLyrics = ""; break;
+            case HotkeyAction.PlayPause: _settings.KeyPlayPause = ""; break;
+            case HotkeyAction.Next: _settings.KeyNext = ""; break;
+            case HotkeyAction.Previous: _settings.KeyPrevious = ""; break;
+            case HotkeyAction.TransparentBg: _settings.KeyTransparentBg = ""; break;
+        }
+        var normalized = _settings.Normalized();
+        _settings.CopyFrom(normalized);
+        SettingsStore.Save(_settings);
+        ApplyHotkeys();
+    }
+
+    /// <summary>QA：上一轮 ApplyHotkeys 里注册失败的动作数。</summary>
+    internal string DebugHotkeyFailures => string.Join(",", _hotkeys.Failed);
 
     /// <summary>QA：背景暗度这条链路的实际状态（opacity / 已应用值 / 背景图尺寸）。</summary>
     internal string DebugScrimState =>

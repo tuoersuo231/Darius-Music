@@ -31,6 +31,7 @@ public partial class HotkeyWindow : Window
     private readonly Func<IReadOnlyList<HotkeyAction>> _onApply;
     private readonly Dictionary<HotkeyAction, TextBlock> _labels = new();
     private readonly Dictionary<HotkeyAction, Border> _boxes = new();
+    private readonly Dictionary<HotkeyAction, string> _names = new();
     private HotkeyAction? _recording;
 
     public HotkeyWindow(AppSettings settings, Func<IReadOnlyList<HotkeyAction>> onApply)
@@ -123,6 +124,7 @@ public partial class HotkeyWindow : Window
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var name = new TextBlock { Text = label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(name, 0);
@@ -152,6 +154,20 @@ public partial class HotkeyWindow : Window
             Grid.SetColumn(box, 1);
             grid.Children.Add(box);
 
+            // 清除：把这一个动作的键去掉（不是恢复默认）。清掉之后这个动作就没有键可按，别的动作不受影响。
+            var clear = new Button
+            {
+                Content = "清除",
+                Style = (Style)FindResource("GhostButton"),
+                Padding = new Thickness(9, 3, 9, 3),
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            clear.Click += (_, _) => ClearOne(action);
+            Grid.SetColumn(clear, 2);
+            grid.Children.Add(clear);
+
             var reset = new Button
             {
                 Content = "重置",
@@ -161,7 +177,7 @@ public partial class HotkeyWindow : Window
                 VerticalAlignment = VerticalAlignment.Center,
             };
             reset.Click += (_, _) => ResetOne(action);
-            Grid.SetColumn(reset, 2);
+            Grid.SetColumn(reset, 3);
             grid.Children.Add(reset);
 
             hotkeyRows.Children.Add(grid);
@@ -174,6 +190,7 @@ public partial class HotkeyWindow : Window
 
             _labels[action] = value;
             _boxes[action] = box;
+            _names[action] = label;
         }
         hotkeyRows.Children.Add(new Border { Height = 1, Background = Brushes.Transparent, Margin = new Thickness(0, 3, 0, 0) });
     }
@@ -255,6 +272,16 @@ public partial class HotkeyWindow : Window
         {
             txtStatus.Text = $"「{text}」已生效（全局）。";
         }
+    }
+
+    /// <summary>只清掉这一个动作的绑定，其它动作不动。</summary>
+    private void ClearOne(HotkeyAction action)
+    {
+        SetText(action, "");
+        _recording = null;
+        Refresh();
+        _onApply();
+        txtStatus.Text = $"「{_names[action]}」的快捷键已清除，这个动作现在没有按键（其它动作不受影响）。";
     }
 
     private void ResetOne(HotkeyAction action)

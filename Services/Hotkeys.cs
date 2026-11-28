@@ -102,8 +102,11 @@ public static class HotkeyText
 
     /// <summary>Settings-file hygiene: canonical text for a legal chord, otherwise the default.
     /// Turns a legacy "P" (window-local, effectively dead) into "Ctrl+P" on the next load/save.</summary>
-    public static string NormalizeOrDefault(string? text, string fallback)
+    public static string NormalizeOrDefault(string? text, string fallback, bool allowEmpty = false)
     {
+        // 清空是合法状态：用户在那一行按了「清除」，就别再悄悄塞回默认键，否则永远清不掉。
+        // 非法文本仍然回退默认（旧配置里的裸字母 "P" 就是这样被救回来的）。
+        if (allowEmpty && string.IsNullOrWhiteSpace(text)) return "";
         if (TryParse(text, out var chord) && IsAllowed(chord, out _)) return Format(chord);
         if (TryParse(fallback, out var def) && IsAllowed(def, out _)) return Format(def);
         return fallback;

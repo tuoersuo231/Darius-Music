@@ -594,6 +594,45 @@ public static class Program
             app.Shutdown();
             return;
         }
+        if (args.Contains("--input-qa"))
+        {
+            var lines = new List<string>();
+            var ctl = new PlayerController(settings);
+            var win = new MainWindow(ctl);
+            win.Show();
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Pump(400);
+
+            // 1) 空格：窗口级 PreviewKeyDown 应该把空格吃掉
+            var source = PresentationSource.FromVisual(win);
+            var keyArgs = new System.Windows.Input.KeyEventArgs(
+                System.Windows.Input.Keyboard.PrimaryDevice, source, 0, System.Windows.Input.Key.Space)
+            {
+                RoutedEvent = System.Windows.UIElement.PreviewKeyDownEvent,
+            };
+            win.RaiseEvent(keyArgs);
+            lines.Add($"space.handled={keyArgs.Handled} state={ctl.PlaybackState}");
+
+            // 2) 快捷键清除：清掉「下一首」后应当持久化成空，而且不注册
+            win.DebugClearHotkey(HotkeyAction.Next);
+            var afterClear = SettingsStore.Load();
+            lines.Add($"hotkey.next='{afterClear.KeyNext}' (want empty) " +
+                      $"playpause='{afterClear.KeyPlayPause}' failed={win.DebugHotkeyFailures}");
+            lines.Add("hotkey.reset_back=" + (afterClear.KeyNext.Length == 0 ? "cleared" : "still-set"));
+
+            // 3) 播放页频谱：默认关
+            win.DebugOpenPlayerPage();
+            Pump(500);
+            lines.Add("player.spectrum " + (win.PlayerView?.DebugSpectrumState ?? "no-view"));
+
+            var report = Arg(args, "--report");
+            if (string.IsNullOrWhiteSpace(report))
+                report = System.IO.Path.Combine(Services.AppPaths.DataDir, "input-qa.txt");
+            try { File.WriteAllLines(report, lines); }
+            catch (Exception ex) { Console.Error.WriteLine("report failed: " + ex.Message); }
+            app.Shutdown();
+            return;
+        }
         if (args.Contains("--scrim-state-qa"))
         {
             // 背景暗度只在真的显示封面/背景图时才铺那层黑。这里把两个状态都打出来。

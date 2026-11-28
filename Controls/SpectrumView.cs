@@ -80,6 +80,29 @@ public sealed class SpectrumView : FrameworkElement
     /// 参数被设置窗口改过之后调这个：服务重新分配缓冲、所有活着的控件马上按新参数重画。
     /// 不用重启 —— 「频谱设置」里拖滑块就是走这条路。
     /// </summary>
+    /// <summary>
+    /// 这个实例被单独关掉（播放页的「显示频谱」开关）：无论全局频谱参数怎么设，它都不显示。
+    /// 注意它只影响这一个控件，不会去动 SpectrumOptions。
+    /// </summary>
+    public bool Suppressed
+    {
+        get => _suppressed;
+        set
+        {
+            if (_suppressed == value) return;
+            _suppressed = value;
+            ApplyOptions();
+        }
+    }
+
+    private bool _suppressed;
+
+    /// <summary>
+    /// 这个实例自己说了算（播放页那一份）：勾了播放页的「显示频谱」就显示，不看全局的「启用频谱」。
+    /// 否则两个开关叠在一起，用户勾了播放页那个还是一根柱子都没有（全局那个默认是关的）。
+    /// </summary>
+    public bool ForceOn { get; set; }
+
     /// <summary>QA：采集服务到底起没起来。stopped 时柱子必然是 0（只是控件显示了）。</summary>
     internal static string DebugServiceState =>
         _shared == null ? "none" : (_shared.Running ? "running" : "stopped");
@@ -100,7 +123,7 @@ public sealed class SpectrumView : FrameworkElement
     {
         var options = SpectrumOptions.Current;
         _options = options;
-        bool wanted = options.Enabled && (!OnlyInBackdrop || options.IsBackdrop);
+        bool wanted = !Suppressed && (ForceOn || options.Enabled) && (!OnlyInBackdrop || options.IsBackdrop);
         Visibility = wanted ? Visibility.Visible : Visibility.Collapsed;
         if (!wanted) return;
         // 设置窗口里刚勾上「启用频谱」时，服务在启动那次因为 Enabled=false 根本没开始抓音频；

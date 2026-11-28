@@ -393,6 +393,8 @@ public sealed class NowPlayingView : Grid
             OnlyInBackdrop = true,
         };
         _spectrum = spectrum;
+        spectrum.ForceOn = true;                          // 播放页这一份由它自己的开关决定
+        spectrum.Suppressed = !_settings.PlayerSpectrum;   // 默认关：播放页底部那条频谱太抢
         _root.Children.Add(spectrum);
         _root.Children.Add(_content);
         ApplySpectrumOrder();
@@ -824,6 +826,7 @@ public sealed class NowPlayingView : Grid
     /// app settings, so the desktop overlay's own numbers stay untouched.</summary>
     private void ApplyPlayerSettings()
     {
+        if (_spectrum != null) _spectrum.Suppressed = !_settings.PlayerSpectrum;
         var view = _settings.Clone();
         view.FontSize = _settings.PlayerFontSize;
         view.VisibleLines = _settings.PlayerVisibleLines;
@@ -1117,6 +1120,11 @@ public sealed class NowPlayingView : Grid
             v => $"{v:0}", v => _settings.PlayerBackdropBlur = Math.Round(v));
         SliderRow(stack, "背景暗度", 0, 100, _settings.PlayerBackdropOpacity * 100,
             v => $"{v:0}%", v => _settings.PlayerBackdropOpacity = Math.Round(v) / 100.0);
+        SwitchRow(stack, "显示频谱", _settings.PlayerSpectrum, on =>
+        {
+            _settings.PlayerSpectrum = on;
+            if (_spectrum != null) _spectrum.Suppressed = !on;
+        });
         SwitchRow(stack, "字幕在频谱之上", _settings.PlayerLyricsAboveSpectrum, on =>
         {
             _settings.PlayerLyricsAboveSpectrum = on;
@@ -1126,6 +1134,11 @@ public sealed class NowPlayingView : Grid
     }
 
     /// <summary>QA：切换「字幕在频谱之上」。</summary>
+    /// <summary>QA：播放页频谱的开关状态。</summary>
+    internal string DebugSpectrumState =>
+        $"setting={_settings.PlayerSpectrum} suppressed={_spectrum?.Suppressed} " +
+        $"visibility={_spectrum?.Visibility}";
+
     internal string DebugSetLyricsAbove(bool on)
     {
         _settings.PlayerLyricsAboveSpectrum = on;

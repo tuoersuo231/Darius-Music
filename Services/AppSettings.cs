@@ -120,6 +120,8 @@ public sealed class AppSettings
     public double PlayerBackdropOpacity { get; set; } = 0.50; // 背景暗度（越大越暗）
     /// <summary>播放页：歌词画在频谱之上（关掉则频谱盖在歌词上）。</summary>
     public bool PlayerLyricsAboveSpectrum { get; set; } = true;
+    /// <summary>播放界面底部那条频谱。默认关（用户：播放页用频谱太丑）。</summary>
+    public bool PlayerSpectrum { get; set; } = false;
     public double Scale { get; set; } = 1.0;        // global size multiplier
     public string FontFamily { get; set; } = "LXGW WenKai";
     public double Volume { get; set; } = 0.85;
@@ -270,11 +272,12 @@ public sealed class AppSettings
         // 快捷键本身以前根本没有参与 Normalized()，而 Normalized() 在每次 Load 和 Save 都会被调用 —
         // 于是用户改过的键当场写进文件成了默认值，重启后又变回默认值，看起来就是「改不了」。
         // 同时这里顺带规范化：旧版残留的裸字母（"P"）不再合法，会换成新的默认值 "Ctrl+P"。
-        KeyAboveApps = HotkeyText.NormalizeOrDefault(KeyAboveApps, DefaultKeyAboveApps),
-        KeyLyrics = HotkeyText.NormalizeOrDefault(KeyLyrics, DefaultKeyLyrics),
-        KeyPlayPause = HotkeyText.NormalizeOrDefault(KeyPlayPause, DefaultKeyPlayPause),
-        KeyNext = HotkeyText.NormalizeOrDefault(KeyNext, DefaultKeyNext),
-        KeyPrevious = HotkeyText.NormalizeOrDefault(KeyPrevious, DefaultKeyPrevious),
+        // allowEmpty: true —— 每个动作都能被「清除」，清空后就不再注册，不再回落到默认键。
+        KeyAboveApps = HotkeyText.NormalizeOrDefault(KeyAboveApps, DefaultKeyAboveApps, allowEmpty: true),
+        KeyLyrics = HotkeyText.NormalizeOrDefault(KeyLyrics, DefaultKeyLyrics, allowEmpty: true),
+        KeyPlayPause = HotkeyText.NormalizeOrDefault(KeyPlayPause, DefaultKeyPlayPause, allowEmpty: true),
+        KeyNext = HotkeyText.NormalizeOrDefault(KeyNext, DefaultKeyNext, allowEmpty: true),
+        KeyPrevious = HotkeyText.NormalizeOrDefault(KeyPrevious, DefaultKeyPrevious, allowEmpty: true),
         // Empty is legal here: this one has no default chord on purpose.
         KeyTransparentBg = HotkeyText.NormalizeOrDefault(KeyTransparentBg, ""),
         ThemeAccent = Palette.Normalize(ThemeAccent, Palette.DefaultAccent),
@@ -306,6 +309,10 @@ public sealed class AppSettings
         PlayerTextColor = Sanitize(PlayerTextColor, "FFFFFF"),
         PlayerBackdropBlur = Math.Clamp(PlayerBackdropBlur, 0, 80),
         PlayerBackdropOpacity = Math.Clamp(PlayerBackdropOpacity, 0, 1),
+        // 这两个以前漏在 Normalized() 外面：每次 Load/Save 都会被默认值冲掉，
+        // 于是「字幕在频谱之上」关了会自己弹回、播放页频谱开关也存不住。
+        PlayerLyricsAboveSpectrum = PlayerLyricsAboveSpectrum,
+        PlayerSpectrum = PlayerSpectrum,
         Scale = Math.Clamp(Scale, 1.0, 4.0),
         FontFamily = string.IsNullOrWhiteSpace(FontFamily) ? "Microsoft YaHei UI" : FontFamily,
         Volume = Math.Clamp(Volume, 0, 1),
