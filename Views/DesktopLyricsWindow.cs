@@ -150,6 +150,7 @@ public sealed class DesktopLyricsWindow : Window
             ApplySettings(settings);
             RepositionWindow();
             AnimateEntrance();
+            StartTrace();
             // The overlay is normally switched on *while a track is already playing*. Nothing would
             // hand the fresh window its document in that case: LyricsChanged fired before it existed,
             // and the per-tick path only refreshes the placeholder — so the column stayed empty (only
@@ -603,6 +604,31 @@ public sealed class DesktopLyricsWindow : Window
     internal Rect DebugWorkArea() => WorkAreaInDips();
 
     private string _styleKey = "";
+
+    /// <summary>
+    /// 诊断（环境变量 DARIUS_OVERLAY_TRACE=1）：每 2 秒往 overlay.log 记一行
+    /// 「前台是谁 / 我们是不是被压在下面 / 这一轮画了多少帧」。
+    /// 用来分开两种「全屏游戏里看不到歌词」：
+    ///   · renders 一直在涨、anythingAbove=False → 窗口是好的、位也画了，是合成层没送到屏幕（MPO/独立翻转）；
+    ///   · renders 不涨 → 我们自己没画（逻辑 bug）。
+    /// 默认不开，正常使用不会写日志。
+    /// </summary>
+    private void StartTrace()
+    {
+        if (Environment.GetEnvironmentVariable("DARIUS_OVERLAY_TRACE") != "1") return;
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        timer.Tick += (_, _) =>
+        {
+            try
+            {
+                var fg = NativeMethods.GetForegroundWindow();
+                LogState($"trace fg={fg.ToInt64():X} above={AnythingAbove()} renders={_stack.RenderCount} " +
+                         $"ownActive={OwnWindowActive()}");
+            }
+            catch { }
+        };
+        timer.Start();
+    }
 
     private void LogState(string where)
     {
