@@ -1309,6 +1309,9 @@ public sealed class NowPlayingView : Grid
     /// <summary>QA: switch the portrait header between the compact and the big-cover form.</summary>
     public void DebugSetCompactHeader(bool compact) => SetCompactHeader(compact);
 
+    /// <summary>QA：外部改完 settings 之后重跑一遍播放页参数（等价于用户松手那一下）。</summary>
+    internal void DebugReapplySettings() => ApplyPlayerSettings();
+
     /// <summary>QA: drive the lyric renderer directly, so its per-frame cost can be timed without the
     /// 16 ms player clock in the way.</summary>
     internal void DebugAdvance(long positionMs) => _stack.Tick(positionMs);
@@ -1320,6 +1323,8 @@ public sealed class NowPlayingView : Grid
     internal double DebugShift => _stack.DebugShift;
     internal double DebugOffsetFix => _stack.DebugOffsetFix;
     internal string DebugRows => _stack.DebugRows;
+    /// <summary>QA：字幕列的烘焙宽度 vs 它被画进去的盒子。</summary>
+    internal string DebugColumnState => _stack.DebugColumn;
     internal string DebugFrameWork => _stack.DebugFrameWork;
 
     /// <summary>QA: how long the column's own DrawCore takes per repaint (the geometry emission, not

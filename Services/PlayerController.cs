@@ -109,6 +109,13 @@ public sealed class PlayerController : IDisposable
     /// <summary>QA：把 Current 指到某首歌（不走播放），用来验证逐曲频谱的解析顺序。</summary>
     internal void DebugSetCurrent(Song? song) => Current = song;
 
+    /// <summary>QA：塞一份假歌词，让播放页在没有音乐的环境里也能画字幕（窗口宽度 QA 用）。</summary>
+    internal void DebugSetLyrics(LyricDocument? doc)
+    {
+        Lyrics = doc;
+        LyricsChanged?.Invoke();
+    }
+
     /// <summary>Recomputes how many of each playlist's paths still exist, so the sidebar count and
     /// the list agree (a playlist can hold paths whose file was moved or deleted).</summary>
     public void RefreshPlaylistCounts()

@@ -493,13 +493,25 @@ public sealed class LyricStackView : FrameworkElement
     /// </summary>
     private double ComputePerspectiveShift(double width)
     {
-        var line = GetLine(_current);
+        // 必须用**当前这个列宽**烘出来的几何。重建期间 GetLine 会先拿上一份（旧列宽）的几何当替身，
+        // 用它算位移会把整列推歪几十到两百多像素 —— 用户报的「拖窗口宽度时别的 UI 都调好了、
+        // 字幕还挂在老位置被窗口切掉」就是这条：位移按旧列宽的朗读行中心算出来，然后被锁住不再更新。
+        var line = _cache.TryGetValue(_current, out var fresh) ? fresh : BuildLine(_current);
         if (line == null) return 0;
         var bounds = (line.WarpedInk ?? line.Ink).Bounds;
         if (bounds.IsEmpty) return 0;
         double x0 = (width - _columnWidth) / 2;
+        _dbgShiftInkCentre = bounds.Left + bounds.Width / 2;
+        _dbgShiftColumn = _columnWidth;
+        _dbgShiftCue = _current;
         return width / 2 - (bounds.Left + bounds.Width / 2) - x0;
     }
+
+    /// <summary>
+    /// 兜底：列比窗口还宽时（窗口被拖得很窄）任何横向位移都只会让字更早被切掉，直接居中。
+    /// 放得下的情况一律不动 —— 短句单独居中的位移本来就可能几十像素，夹死了反而不居中。
+    /// </summary>
+    private double ClampShift(double shift, double width) => _columnWidth >= width - 1 ? 0 : shift;
 
     /// <summary>
     /// The column's horizontal centring, eased across a cue change. Without the ease the shift is a
@@ -509,10 +521,19 @@ public sealed class LyricStackView : FrameworkElement
     /// </summary>
     private double AnimatedPerspectiveShift(double width)
     {
-        if (!double.IsNaN(_shiftLock)) return _shiftLock;
+        // 宽度变了就重算：这个位移是"把朗读行的中心摆到窗口中心"，窗口宽度一改前提就变了。
+        // 同一宽度下连续多帧才真正省得下来，所以缓存本身没损失。
+        if (!double.IsNaN(_shiftLock) && Math.Abs(width - _shiftLockWidth) < 0.5) return _shiftLock;
         _shiftLock = ComputePerspectiveShift(width);
+        _shiftLockWidth = width;
         return _shiftLock;
     }
+
+    /// <summary>Width the locked shift was computed for (QA: a mismatch with the live width is the bug).</summary>
+    private double _shiftLockWidth = double.NaN;
+    /// <summary>Inputs of the last shift computation, for the column diagnostics.</summary>
+    private double _dbgShiftInkCentre, _dbgShiftColumn;
+    private int _dbgShiftCue = -1;
 
     private double HeightOf(int index)
     {
@@ -575,6 +596,14 @@ public sealed class LyricStackView : FrameworkElement
         base.OnRenderSizeChanged(sizeInfo);
         InvalidateVisual();
     }
+
+    /// <summary>Diagnostics: what the column actually got baked with vs the box it is drawn into.
+    /// A <c>column</c> wider than <c>size</c> means the text can only run off the edge.</summary>
+    public string DebugColumn =>
+        $"column={_columnWidth:0} size={RenderSize.Width:0}x{RenderSize.Height:0} " +
+        $"shift={_perspectiveShift:0.0} lock={_shiftLock:0.0} pxPerDip={_pxPerDip:0.000} " +
+        $"centred={LineCentredShift} perspective={_perspective} " +
+        $"| lockWidth={_shiftLockWidth:0} lockCue={_dbgShiftCue} ink@={_dbgShiftInkCentre:0} col@={_dbgShiftColumn:0} cue={_current}";
 
     /// <summary>Diagnostics: how often WPF actually repainted the column, and how long each paint took.</summary>
     public long RenderCount { get; private set; }
@@ -769,8 +798,8 @@ public sealed class LyricStackView : FrameworkElement
             _scaleCenterX = _columnWidth / 2;
         }
         _perspectiveShift = !_perspective ? 0
-            : LineCentredShift ? ComputePerspectiveShift(width)
-            : AnimatedPerspectiveShift(width);
+            : ClampShift(LineCentredShift ? ComputePerspectiveShift(width)
+            : AnimatedPerspectiveShift(width), width);
 
         if (CaptureRows) _drawnRows.Clear();
         long rw0 = System.Diagnostics.Stopwatch.GetTimestamp();

@@ -5545,6 +5545,90 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             lines.Add($"   {view.DebugLyrics()}");
         }
 
+        // ---- 拖动窗口宽度：字幕列跟不跟得上（--resize-qa）----
+        // 用户报的 bug：拖窄窗口时别的 UI 都重排了，字幕却还挂在老位置，长句直接顶出窗口被切。
+        // 三种走法都试：一步跳过去（松手时正好跨过宽/窄分界线就是这种）、一格一格拖、拉回去。
+        if (args.Contains("--resize-qa"))
+        {
+            if (controller.Lyrics == null)
+            {
+                // 用户那份歌词的长句（照他的截图抄的），专门压「长句会不会顶出窗口」。
+                var qaDoc = new Models.LyricDocument();
+                var qaTexts = new[]
+                {
+                    "僕はバケモノになってしまった", "醜い姿ではお前を愛せやしない", "二度と戻れない定めと知って",
+                    "満たされない夜にそっぽ向いて", "を鳴らしている", "背中越しに伝わった温度",
+                    "噛み砕いた指輪は2カラット", "息も絶え絶えに迎え着いた",
+                };
+                for (int i = 0; i < qaTexts.Length; i++)
+                    qaDoc.Lines.Add(new Models.LyricLine { StartMs = i * 2000, EndMs = i * 2000 + 1900, Text = qaTexts[i] });
+                controller.DebugSetLyrics(qaDoc);
+            }
+            // 用户本机那份播放页参数（E:\Darius Music\data\settings.json 里抄出来的），复现他的截图。
+            settings.PlayerFontSize = 28;
+            settings.PlayerVisibleLines = 11;
+            settings.PlayerLineGap = 15;
+            settings.PlayerCurrentScale = 1.57;
+            settings.PlayerPerspective = true;
+            settings.PlayerTiltAngle = -45;
+            settings.PlayerVanishingOffset = 1.91;
+            settings.PlayerGlow = true;
+            settings.PlayerGlowStrength = 0.51;
+            settings.PlayerLineWidth = 0;
+            view.DebugReapplySettings();
+            view.DebugPinPosition(6000);   // 停在第 4 句（最长的那句）当朗读行
+            void Report(string tag)
+            {
+                lines.Add($"{tag,-12}: {view.DebugState()}");
+                lines.Add($"             {view.DebugColumnState}");
+            }
+
+            window.Width = 1240;
+            window.Height = 820;
+            for (int i = 0; i < 8; i++) PumpFrames(40);
+            Report("wide 1240");
+
+            // ① 一步跳到用户截图那个 802x950（跨过宽/窄分界线，且是最后一次尺寸变化）
+            window.Width = 802;
+            window.Height = 950;
+            for (int i = 0; i < 8; i++) PumpFrames(60);
+            Report("jump 802");
+            Save(window, Path.Combine(dir, "resize-jump-802.png"));
+            // ①b 同样的尺寸，但从"窄"这一侧进来（没有跨分界线），位移必须和上面一模一样
+            window.Width = 500;
+            window.Height = 950;
+            for (int i = 0; i < 6; i++) PumpFrames(60);
+            window.Width = 802;
+            for (int i = 0; i < 8; i++) PumpFrames(60);
+            Report("grow 802");
+            Save(window, Path.Combine(dir, "resize-grow-802.png"));
+
+            // ② 一格一格拖：1400 → 802，每格 16 ms
+            window.Width = 1440;
+            window.Height = 900;
+            for (int i = 0; i < 8; i++) PumpFrames(40);
+            Report("drag start");
+            for (double w = 1400; w >= 802; w -= 32)
+            {
+                window.Width = w;
+                PumpFrames(16);
+            }
+            Report("drag end");
+            for (int i = 0; i < 8; i++) PumpFrames(60);
+            Report("drag settled");
+            Save(window, Path.Combine(dir, "drag-narrow.png"));
+
+            // ③ 再拉宽回去
+            for (double w = 802; w <= 1400; w += 32)
+            {
+                window.Width = w;
+                PumpFrames(16);
+            }
+            for (int i = 0; i < 8; i++) PumpFrames(60);
+            Report("wide again");
+            Save(window, Path.Combine(dir, "drag-wide.png"));
+        }
+
         // 竖版封面页（点击标题区切换）
         window.Width = 520;
         window.Height = 880;
