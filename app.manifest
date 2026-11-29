@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="Darius Music.app" />
+  <!-- 1.3.36：声明 PerMonitorV2。以前默认是「系统 DPI 感知」，显示器缩放从 100% 改成 125% 后，
+       Windows 会把整个窗口位图放大 1.25 倍再摆位置 —— 程序自己算出来"在屏幕里"的坐标（2048 宽的
+       逻辑屏）实际落到 2560 宽的物理像素上，桌面歌词这种贴右边的窗口就有 480+ 像素跑到屏幕外，
+       看起来就是「全屏游戏时歌词不显示」。改成 PerMonitorV2 后程序坐标 = 物理像素，字体也不再被拉伸。 -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>

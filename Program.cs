@@ -972,6 +972,11 @@ public static class Program
             RunLyricDump(args);
             return;
         }
+        if (args.Contains("--overlay-pos-qa"))
+        {
+            RunOverlayPosQa(app, args, settings);
+            return;
+        }
         if (args.Contains("--above-qa"))
         {
             RunAboveQa(app, args, settings);
@@ -3804,6 +3809,45 @@ public static class Program
             Pump(app, 300);
         }
         win.Close();
+        app.Shutdown();
+    }
+
+    /// <summary>
+    /// QA: 桌面歌词窗口的位置校正。存下来的坐标（本机 1417.6,46.4，125% 缩放下工作区只有 1638x922 DIP）
+    /// 以前会把窗口推出屏幕 —— 屏幕上只剩一条缝，看起来就是「全屏时歌词不显示」。这里用同一组坐标起一次，
+    /// 检查窗口是不是整窗落在工作区里。
+    /// </summary>
+    private static void RunOverlayPosQa(Application app, string[] args, AppSettings settings)
+    {
+        string dir = Arg(args, "--overlay-pos-qa") ?? ".";
+        Directory.CreateDirectory(dir);
+        settings.Enabled = true;
+        settings.BackdropMode = BackdropMode.Transparent;
+        settings.OverlayAboveApps = false;
+        settings.CustomPosition = true;
+        settings.WindowX = 1417.6;
+        settings.WindowY = 46.4;
+        var ctl = new PlayerController(settings);
+        ctl.LoadDemo(LrcParser.Demo(), DemoCover());
+        var overlay = new DesktopLyricsWindow(ctl, settings);
+        overlay.Show();
+        app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        Pump(app, 600);
+        var area = overlay.DebugWorkArea();
+        bool fits = overlay.Left >= area.Left - 0.5 && overlay.Top >= area.Top - 0.5 &&
+                    overlay.Left + overlay.Width <= area.Right + 0.5 &&
+                    overlay.Top + overlay.Height <= area.Bottom + 0.5;
+        var lines = new List<string>
+        {
+            $"requested = {settings.WindowX:0.#},{settings.WindowY:0.#}",
+            $"workarea  = ({area.Left:0},{area.Top:0})-({area.Right:0},{area.Bottom:0})  {area.Width:0}x{area.Height:0}",
+            $"applied   = ({overlay.Left:0},{overlay.Top:0})  {overlay.Width:0}x{overlay.Height:0}",
+            $"fits      = {fits}",
+            $"geometry  = {overlay.DebugGeometry()}",
+        };
+        Save(overlay, Path.Combine(dir, "overlay-pos.png"));
+        File.WriteAllLines(Path.Combine(dir, "overlay-pos.txt"), lines);
+        overlay.Close();
         app.Shutdown();
     }
 

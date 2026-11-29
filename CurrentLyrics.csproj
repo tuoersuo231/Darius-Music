@@ -15,7 +15,7 @@
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <StartupObject>CurrentLyrics.Program</StartupObject>
-    <Version>1.3.35</Version>
+    <Version>1.3.36</Version>
     <!-- 只保留中文/英文的卫星资源：自包含发布里每种语言 1.3 MB，十几种纯属浪费。 -->
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <!-- 发布包里不要 .pdb（12 MB）：它是调试用的，用户用不上。 -->
@@ -24,6 +24,9 @@
     <Product>Darius Music</Product>
     <AssemblyTitle>Darius Music</AssemblyTitle>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <!-- 1.3.36：PerMonitorV2（见 app.manifest）。DIALOG/窗口坐标必须等于物理像素，否则 125% 缩放下
+         桌面歌词会被 Windows 拉伸 1.25 倍摆到屏幕外面去。 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- 更新源跟着包走：发布时用 -p:UpdateFeedDefault=... 烘一个进去；留空则只认
          exe 旁边的 update-feed.txt（一行地址，# 开头是注释）。本仓库不内置任何地址。-->
     <UpdateFeedDefault Condition="'$(UpdateFeedDefault)' == ''"></UpdateFeedDefault>

@@ -162,6 +162,35 @@ internal static class NativeMethods
     /// <summary>"Top of the topmost band" for SetWindowPos.</summary>
     public static readonly IntPtr HWND_TOPMOST = new(-1);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+
     /// <summary>Bottom of the whole z-order: because HWND_NOTOPMOST alone only puts a window at the TOP
     /// of the non-topmost band (still over every normal app), switching 显示在其他应用上层 off has to
     /// sink explicitly, or nothing visibly changes until Windows re-stacks the screen.</summary>

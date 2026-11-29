@@ -178,6 +178,18 @@ public sealed class DesktopLyricsWindow : Window
             if (!IsLoaded) return;
             PaintSoon();
         };
+        // 显示器缩放/分辨率/任务栏变化：存下来的位置可能就跑到屏幕外面了（125% 缩放比 100% 少 20%
+        // 的逻辑宽度），重新夹一次。DpiChanged 在 WPF 4.6.2+ 才有，跨显示器拖动时触发。
+        DpiChanged += (_, _) =>
+        {
+            if (!IsLoaded) return;
+            RepositionWindow();
+        };
+        SystemParameters.StaticPropertyChanged += (_, e) =>
+        {
+            if (!IsLoaded) return;
+            if (e.PropertyName == nameof(SystemParameters.WorkArea)) RepositionWindow();
+        };
 
         // A window that was filled before it had a presentation source, or that was hidden while the
         // track changed, can come back with its backdrop element intact and the glyph column never
@@ -275,11 +287,19 @@ public sealed class DesktopLyricsWindow : Window
             if (hwnd == IntPtr.Zero) return;
             if (!GetWindowRect(hwnd, out var rect)) return;
             var dpi = VisualTreeHelper.GetDpi(this);
-            _settings.WindowX = rect.Left / dpi.DpiScaleX;
-            _settings.WindowY = rect.Top / dpi.DpiScaleY;
+            var area = WorkAreaInDips();
+            double x = rect.Left / dpi.DpiScaleX;
+            double y = rect.Top / dpi.DpiScaleY;
+            // 拖出屏幕的位置不许存：存下来下次启动就整窗跑到屏幕外面（缩放变了更糟）。
+            double maxLeft = Math.Max(area.Left, area.Right - Width);
+            double maxTop = Math.Max(area.Top, area.Bottom - Height);
+            _settings.WindowX = Math.Clamp(x, area.Left, maxLeft);
+            _settings.WindowY = Math.Clamp(y, area.Top, maxTop);
             _settings.CustomPosition = true;
             SettingsStore.Save(_settings);
             LogState($"drag-saved {_settings.WindowX:0},{_settings.WindowY:0}");
+            if (Math.Abs(_settings.WindowX - x) > 0.5 || Math.Abs(_settings.WindowY - y) > 0.5)
+                RepositionWindow();      // 真的被推出了屏幕：马上挪回来
         }
         catch (Exception ex) { LogState("drag-save-failed " + ex.GetType().Name + ": " + ex.Message); }
     }
@@ -448,9 +468,9 @@ public sealed class DesktopLyricsWindow : Window
         if (_aboveWatchdogTimer != null) return;
         // Safety net for windows that re-raise themselves without a foreground change (toggling
         // fullscreen inside a game). Only acts when something really is above — no constant churn.
-        // 700 ms, not 1.5 s: another topmost window that grabs the top every frame otherwise keeps the
-        // overlay buried for a visible moment.
-        _aboveWatchdogTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+        // 250 ms, not 700: 全屏游戏（Minecraft 的 GLFW 窗口就带 WS_EX_TOPMOST）会在自己拿到前台的
+        // 那几帧里压在歌词上面，700 ms 的间隔意味着用户先看到"歌词没了"再看到它跳回来。
+        _aboveWatchdogTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _aboveWatchdogTimer.Tick += (_, _) =>
         {
             if (!_settings.OverlayAboveApps) return;
@@ -488,6 +508,27 @@ public sealed class DesktopLyricsWindow : Window
                 if (!_settings.OverlayAboveApps) return;
                 if (hwnd == new WindowInteropHelper(this).Handle) return;
                 QueueRaise();
+                // 全屏游戏（尤其带 WS_EX_TOPMOST 的，Minecraft/GLFW 就是）进全屏时会把整块屏幕
+                // 连自己的顶层一起抢走，一次补顶经常抢不回。这里按"前台窗口是不是铺满整个显示器"
+                // 再加一小串补顶（150/400/900 ms），抢在它后面落位。
+                if (ForegroundCoversMonitor(hwnd))
+                {
+                    LogState("fullscreen-foreground");
+                    for (int i = 1; i <= 3; i++)
+                    {
+                        var delay = i switch { 1 => 150, 2 => 400, _ => 900 };
+                        var timer = new System.Windows.Threading.DispatcherTimer
+                        {
+                            Interval = TimeSpan.FromMilliseconds(delay),
+                        };
+                        timer.Tick += (s, _) =>
+                        {
+                            ((System.Windows.Threading.DispatcherTimer)s!).Stop();
+                            if (_settings.OverlayAboveApps) RaiseAbove();
+                        };
+                        timer.Start();
+                    }
+                }
             };
             _foregroundHook = NativeMethods.SetWinEventHook(
                 NativeMethods.EVENT_SYSTEM_FOREGROUND, NativeMethods.EVENT_SYSTEM_FOREGROUND,
@@ -498,6 +539,19 @@ public sealed class DesktopLyricsWindow : Window
         NativeMethods.UnhookWinEvent(_foregroundHook);
         _foregroundHook = IntPtr.Zero;
         _foregroundProc = null;
+    }
+
+    /// <summary>前台窗口是不是铺满了它所在的显示器（= 全屏游戏/全屏播放器）。</summary>
+    private static bool ForegroundCoversMonitor(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if (!GetWindowRect(hwnd, out var rect)) return false;
+        var screen = System.Windows.Forms.Screen.FromHandle(hwnd);
+        if (screen == null) return false;
+        var bounds = screen.Bounds;
+        int tolerance = 4;
+        return rect.Left <= bounds.Left + tolerance && rect.Top <= bounds.Top + tolerance &&
+               rect.Right >= bounds.Right - tolerance && rect.Bottom >= bounds.Bottom - tolerance;
     }
 
     private void ApplyWindowStyles()
@@ -518,6 +572,35 @@ public sealed class DesktopLyricsWindow : Window
         NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_FRAMECHANGED);
     }
+
+    /// <summary>
+    /// QA: DPI/几何真相。物理像素（DWM、GetWindowRect）、WPF 的 DIP 坐标、显示器工作区、进程的
+    /// DPI 感知级别，一次全打出来 —— 判断"窗口为什么跑到屏幕外面"只需要这一行。
+    /// </summary>
+    public string DebugGeometry()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var mi = new NativeMethods.MONITORINFO
+        {
+            cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>(),
+        };
+        IntPtr monitor = hwnd != IntPtr.Zero ? NativeMethods.MonitorFromWindow(hwnd, 2) : IntPtr.Zero;
+        string monitorText = monitor != IntPtr.Zero && NativeMethods.GetMonitorInfo(monitor, ref mi)
+            ? $"monitor=({mi.rcMonitor.Left},{mi.rcMonitor.Top})-({mi.rcMonitor.Right},{mi.rcMonitor.Bottom}) work=({mi.rcWork.Left},{mi.rcWork.Top})-({mi.rcWork.Right},{mi.rcWork.Bottom})"
+            : "monitor=?";
+        string winText = hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var r)
+            ? $"win=({r.Left},{r.Top})-({r.Right},{r.Bottom})"
+            : "win=?";
+        int aware = hwnd == IntPtr.Zero ? -1
+            : NativeMethods.GetAwarenessFromDpiAwarenessContext(NativeMethods.GetWindowDpiAwarenessContext(hwnd));
+        var work = WorkAreaInDips();
+        return $"dpi={dpi.DpiScaleX:0.00} aware={aware} {monitorText} {winText} " +
+               $"wpf=({Left:0},{Top:0}) {Width:0}x{Height:0} workDips=({work.Left:0},{work.Top:0})-({work.Right:0},{work.Bottom:0})";
+    }
+
+    /// <summary>QA: 窗口自己算出来的工作区（DIP），和 Left/Top 同一套单位。</summary>
+    internal Rect DebugWorkArea() => WorkAreaInDips();
 
     private string _styleKey = "";
 
@@ -555,9 +638,39 @@ public sealed class DesktopLyricsWindow : Window
         public int Left, Top, Right, Bottom;
     }
 
+    /// <summary>
+    /// 窗口所在显示器的**工作区**，换算成和 WPF Left/Top 同一套 DIP。
+    /// 不能用 <c>SystemParameters.WorkArea</c>：它按"系统 DPI"换算，而显示器缩放改过之后（本机
+    /// 125% 缩放、系统 DPI 还是 96）它报的是 2048x1152，比真实的 1638x922 大 25% —— 用它夹位置，
+    /// 窗口右边缘正好被推到屏幕外面（桌面歌词"全屏时看不到"就是这么来的）。
+    /// </summary>
+    private Rect WorkAreaInDips()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double scale = dpi.DpiScaleX > 0.1 ? dpi.DpiScaleX : 1.0;
+        if (hwnd != IntPtr.Zero)
+        {
+            IntPtr monitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            var info = new NativeMethods.MONITORINFO
+            {
+                cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>(),
+            };
+            if (monitor != IntPtr.Zero && NativeMethods.GetMonitorInfo(monitor, ref info))
+            {
+                return new Rect(
+                    info.rcWork.Left / scale,
+                    info.rcWork.Top / scale,
+                    (info.rcWork.Right - info.rcWork.Left) / scale,
+                    (info.rcWork.Bottom - info.rcWork.Top) / scale);
+            }
+        }
+        return SystemParameters.WorkArea;
+    }
+
     private void RepositionWindow()
     {
-        var area = SystemParameters.WorkArea;
+        var area = WorkAreaInDips();
         // The window is exactly the lyric column now: no backdrop to grow for.
         var minimum = _stack.ContentMinimum;
         double wantedWidth = _settings.LineWidth + 36;
@@ -565,14 +678,17 @@ public sealed class DesktopLyricsWindow : Window
         Width = Math.Min(area.Width - 20, Math.Max(minimum.Width, wantedWidth));
         Height = Math.Min(area.Height - 40, Math.Max(minimum.Height, wantedHeight));
         bool hasPosition = _settings.CustomPosition;
+        // 整窗必须落在工作区里。以前只保证"至少露 120 px"，于是显示器缩放从 100% 变成 125% 之后，
+        // 存下来的坐标能把窗口推到屏幕外面（本机实测超出右边缘 482 个物理像素，屏幕上只剩一条缝），
+        // 用户看到的就是「全屏游戏里歌词不显示」—— 窗口大半在屏幕外，歌词自然看不到。
+        double maxLeft = Math.Max(area.Left, area.Right - Width);
+        double maxTop = Math.Max(area.Top, area.Bottom - Height);
         Left = hasPosition
-            ? Math.Clamp(_settings.WindowX, area.Left - Width + 120, area.Right - 120)
-            : area.Left + (area.Width - Width) / 2;
+            ? Math.Clamp(_settings.WindowX, area.Left, maxLeft)
+            : Math.Clamp(area.Left + (area.Width - Width) / 2, area.Left, maxLeft);
         Top = hasPosition
-            ? Math.Clamp(_settings.WindowY, area.Top - Height + 80, area.Bottom - 80)
-            : area.Top + area.Height * _settings.Anchor - Height / 2;
-        if (Top < area.Top) Top = area.Top;
-        if (Top > area.Bottom - Height) Top = area.Bottom - Height;
+            ? Math.Clamp(_settings.WindowY, area.Top, maxTop)
+            : Math.Clamp(area.Top + area.Height * _settings.Anchor - Height / 2, area.Top, maxTop);
     }
 
     private void AnimateEntrance()
