@@ -36,6 +36,14 @@ public static class UpdateService
         public long? SetupSize { get; init; }
         public string? SetupUrl { get; init; }
 
+        /// <summary>
+        /// 绿色包 / 安装包的**额外候选源**（镜像）。主源是家里上行 + Cloudflare 隧道，回源只有
+        /// ~0.2 MB/s，而公共镜像能到 10 MB/s 以上，所以清单里带上镜像，客户端先探速再挑最快的。
+        /// 内容仍由 sha256 兜底，加镜像不影响签名。
+        /// </summary>
+        public string[]? Urls { get; init; }
+        public string[]? SetupUrls { get; init; }
+
         /// <summary>用于比较和排序的整数。</summary>
         public int Number
         {
@@ -319,21 +327,11 @@ public static class UpdateService
 
         if (source.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
-            using var response = await http.GetAsync(source, HttpCompletionOption.ResponseHeadersRead, token);
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? manifest.Size;
-            await using var input = await response.Content.ReadAsStreamAsync(token);
-            await using var output = File.Create(target);
-            var buffer = new byte[81920];
-            long done = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, token)) > 0)
-            {
-                await output.WriteAsync(buffer.AsMemory(0, read), token);
-                done += read;
-                if (total > 0) progress?.Report((double)done / total);
-            }
+            var candidates = new List<string> { source };
+            if (manifest.Urls is { Length: > 0 }) candidates.AddRange(manifest.Urls);
+            // 主源在这条跨境链路上回源只有 ~0.2 MB/s，镜像能到 10 MB/s 以上：先探速再挑。
+            using var http = HttpDownloader.CreateClient();
+            await DownloadFromBestAsync(http, candidates, target, manifest.Sha256, Log, progress, token);
         }
         else
         {
@@ -348,6 +346,50 @@ public static class UpdateService
             throw new InvalidDataException($"SHA256 不符：期望 {manifest.Sha256[..Math.Min(12, manifest.Sha256.Length)]}…，实际 {actual[..12]}…");
         }
         return target;
+    }
+
+    /// <summary>
+    /// 按探测速度依次试每个候选源，谁先下完且哈希对就用谁。任何一个源下到一半失败、
+    /// 或者拿到的文件哈希不对（镜像缓存过期/被截断），就换下一个，不会因此整次更新失败。
+    /// </summary>
+    private static async Task DownloadFromBestAsync(
+        HttpClient http,
+        List<string> candidates,
+        string target,
+        string expectedSha,
+        Action<string> log,
+        IProgress<double>? progress,
+        CancellationToken token)
+    {
+        var ordered = await HttpDownloader.PickFastestAsync(http, candidates, log, token);
+        Exception? last = null;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var source = ordered[i];
+            var url = source.Url;
+            try
+            {
+                var report = await HttpDownloader.DownloadAsync(http, url, target, progress, log, token, source.BytesPerSecond);
+                var actual = HashOf(target);
+                if (actual.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    log($"下载完成 {Path.GetFileName(target)} <- {new Uri(url).Host}: {report.Summary}");
+                    return;
+                }
+                log($"{new Uri(url).Host} 的副本哈希不对，换下一个源");
+                try { File.Delete(target); } catch { }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                log($"{new Uri(url).Host} 下载失败: {ex.GetType().Name} {ex.Message}");
+            }
+        }
+        throw new InvalidDataException("所有下载源都失败了" + (last is null ? "" : "：" + last.Message));
     }
 
     /// <summary>
@@ -379,21 +421,10 @@ public static class UpdateService
 
         if (source.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
-            using var response = await http.GetAsync(source, HttpCompletionOption.ResponseHeadersRead, token);
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? manifest.SetupSize ?? 0;
-            await using var input = await response.Content.ReadAsStreamAsync(token);
-            await using var output = File.Create(target);
-            var buffer = new byte[81920];
-            long done = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, token)) > 0)
-            {
-                await output.WriteAsync(buffer.AsMemory(0, read), token);
-                done += read;
-                if (total > 0) progress?.Report((double)done / total);
-            }
+            var candidates = new List<string> { source };
+            if (manifest.SetupUrls is { Length: > 0 }) candidates.AddRange(manifest.SetupUrls);
+            using var http = HttpDownloader.CreateClient();
+            await DownloadFromBestAsync(http, candidates, target, expected, Log, progress, token);
         }
         else
         {

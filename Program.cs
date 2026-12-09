@@ -105,6 +105,16 @@ public static class Program
         // QA: render the lyric column with the old glyph-outline path for A/B screenshots.
         if (args.Contains("--nobake")) Controls.LyricStackView.UseBakedText = false;
 
+        // QA: 单独跑一遍更新用的下载器，打印各源探测速度和实际吞吐（不启动界面）。
+        //   --download-test <url> [<url> ...] [--out path]
+        if (args.Contains("--download-test"))
+        {
+            var urls = args.SkipWhile(a => a != "--download-test").Skip(1)
+                .TakeWhile(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+            RunDownloadTest(urls, args);
+            return;
+        }
+
         if (args.Contains("--media-test"))
         {
             RunMediaTest(app, args);
@@ -3071,6 +3081,61 @@ public static class Program
         var main = new MainWindow(controller);
         main.Show();
         app.Run();
+    }
+
+    /// <summary>
+    /// QA：--download-test &lt;url&gt; [&lt;url&gt; ...] [--out path]
+    /// 走的就是更新流程用的下载器：先给每个候选源探速，再从最快的那个拉。
+    /// </summary>
+    private static void RunDownloadTest(List<string> urls, string[] args)
+    {
+        if (urls.Count == 0)
+        {
+            Console.WriteLine("usage: --download-test <url> [<url> ...] [--out path]");
+            return;
+        }
+        var outPath = Arg(args, "--out") ?? Path.Combine(Path.GetTempPath(), "darius-dl-test.bin");
+        Console.WriteLine("out  : " + outPath);
+        foreach (var u in urls) Console.WriteLine("cand : " + u);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var http = Services.HttpDownloader.CreateClient();
+            var ordered = Services.HttpDownloader
+                .PickFastestAsync(http, urls, line => Console.WriteLine("  log: " + line), default)
+                .GetAwaiter().GetResult();
+            Console.WriteLine("pick : " + (ordered.Count > 0 ? ordered[0].Url : "(none)"));
+            if (ordered.Count == 0) return;
+
+            var report = Services.HttpDownloader
+                .DownloadAsync(http, ordered[0].Url, outPath, new ConsoleProgress(),
+                    line => Console.WriteLine("\n  log: " + line), default, ordered[0].BytesPerSecond)
+                .GetAwaiter().GetResult();
+            clock.Stop();
+            Console.WriteLine();
+            Console.WriteLine("report : " + report.Summary);
+            var size = new FileInfo(outPath).Length;
+            Console.WriteLine($"file   : {size:N0} bytes (期望 {report.Bytes:N0})");
+            Console.WriteLine("ok     : " + (size == report.Bytes ? "yes" : "NO"));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("\nFAILED: " + ex);
+        }
+        try { File.Delete(outPath); } catch { }
+    }
+
+    private sealed class ConsoleProgress : IProgress<double>
+    {
+        private int _last = -1;
+        public void Report(double value)
+        {
+            var pct = (int)Math.Round(value * 100);
+            if (pct == _last) return;
+            _last = pct;
+            Console.Write($"\r  {pct,3}%");
+        }
     }
 
     private static void RunMediaTest(Application app, string[] args)
