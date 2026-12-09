@@ -329,4 +329,17 @@ internal static class BackdropBlur
         else sh = width / Math.Max(0.001, imageAspect);
         return new Rect((width - sw) / 2, (height - sh) / 2, sw, sh);
     }
+
+    /// <summary>
+    /// 「cover」取景：把图放大到刚好盖满 <paramref name="width"/>×<paramref name="height"/>，超出的部分裁掉。
+    /// 曲库/歌单的壁纸（<c>MainWindow.ApplyThemeImageGeometry</c>）和播放页背景
+    /// （<c>NowPlayingView.RebuildBackdrop</c>）都走这一个函数 —— 以前两边各算一套，
+    /// 窗口尺寸一变就出现「曲库页和播放页的背景取景不一样」（用户反馈）。
+    /// </summary>
+    public static Size CoverSize(BitmapSource image, double width, double height)
+    {
+        double w = Math.Max(1, width), h = Math.Max(1, height);
+        double scale = Math.Max(w / Math.Max(1, image.PixelWidth), h / Math.Max(1, image.PixelHeight));
+        return new Size(Math.Max(w, image.PixelWidth * scale), Math.Max(h, image.PixelHeight * scale));
+    }
 }

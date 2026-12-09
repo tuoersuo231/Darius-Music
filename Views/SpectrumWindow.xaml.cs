@@ -26,6 +26,8 @@ public partial class SpectrumWindow : Window
     {
         public string Title = "";
         public string Subtitle = "";
+        /// <summary>global / songs / playlist / song。用来决定"歌单变了要不要重画这一页"。</summary>
+        public string Kind = "";
         public Action Build = () => { };
     }
 
@@ -68,16 +70,33 @@ public partial class SpectrumWindow : Window
         {
             Title = "频谱设置",
             Subtitle = "拖滑块立刻生效，不用重启；停手一秒自动存进 data\\spectrum.json。",
+            Kind = "global",
             Build = BuildGlobalPage,
         });
 
+        // 歌单在主界面被改过（加歌、删歌、改名）时，这页也要跟着变 —— 否则会出现
+        // 「歌单 8 首，这里有 7 行」这种看着像没刷新的情况。
+        if (_player != null) _player.PlaylistsChanged += OnPlaylistsChanged;
+
         Closed += (_, _) =>
         {
+            if (_player != null) _player.PlaylistsChanged -= OnPlaylistsChanged;
             _saveGlobal.Stop();
             _savePerSong.Stop();
             try { SpectrumOptions.Global.Write(); } catch { }
             try { PerSongSpectrumStore.Save(); } catch { }
         };
+    }
+
+    /// <summary>只重画列表类的页；单曲页正在编辑参数，重画会把面板顶掉。</summary>
+    private void OnPlaylistsChanged()
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_stack.Count == 0) return;
+            if (_stack[^1].Kind is not ("songs" or "playlist")) return;
+            Render(toTop: false);
+        }), DispatcherPriority.Background);
     }
 
     // ---------- 页面栈 ----------
@@ -193,6 +212,7 @@ public partial class SpectrumWindow : Window
     {
         Title = "单独频谱设置",
         Subtitle = "每首歌一套自己的参数，开关打开才生效。",
+        Kind = "songs",
         Build = BuildSongListPage,
     };
 
@@ -225,20 +245,25 @@ public partial class SpectrumWindow : Window
         var playlistRows = new List<UIElement>();
         foreach (var playlist in playlists)
         {
-            var local = playlist.Songs.Where(path => !Playlist.IsCloud(path)).ToList();
-            int enabled = local.Count(path =>
-                PerSongSpectrumStore.Get(PerSongSpectrumStore.KeyFor(path))?.Enabled == true);
+            int total = playlist.Songs.Count;
+            int cloud = playlist.Songs.Count(Playlist.IsCloud);
+            // 本地用 "local:路径"，在线用 "netease:ID" —— 两种键都能查。
+            int enabled = playlist.Songs.Count(path =>
+                PerSongSpectrumStore.Get(Playlist.IsCloud(path) ? path : PerSongSpectrumStore.KeyFor(path))
+                    ?.Enabled == true);
             string info;
-            bool usable = local.Count > 0;
+            bool usable = total > 0;
             if (!usable)
             {
-                info = playlist.Songs.Count > 0
-                    ? "这个歌单只有在线歌曲，暂不支持单独设置"
-                    : "空歌单";
+                info = "空歌单";
             }
             else
             {
-                info = $"{local.Count} 首" + (enabled > 0 ? $" · {enabled} 首已启用" : "");
+                // 首数按**歌单实际条目**算（和主界面列表一致），在线歌曲单独标出来，
+                // 否则「歌单 8 首 / 这里 7 首」看起来就像这页没跟着歌单更新。
+                info = total + " 首";
+                if (cloud > 0) info += $"（{cloud} 首在线）";
+                if (enabled > 0) info += $" · {enabled} 首已启用";
             }
 
             var target = playlist;
@@ -252,11 +277,25 @@ public partial class SpectrumWindow : Window
 
     private void OpenPlaylistPage(Playlist playlist)
     {
+        // 副标题里先把首歌数说清楚：歌单里可能有在线歌曲，它们在这页是不能单独设的。
+        int cloud = playlist.Songs.Count(Playlist.IsCloud);
+        string subtitle = cloud > 0
+            ? $"{playlist.Songs.Count} 首 · 其中 {cloud} 首是在线歌曲（暂不支持单独设）"
+            : $"{playlist.Songs.Count} 首 · 点一首歌单独调它的频谱参数。";
         Push(new Page
         {
             Title = playlist.Name,
-            Subtitle = "点一首歌单独调它的频谱参数。",
-            Build = () => BuildPlaylistPage(playlist),
+            Subtitle = subtitle,
+            Kind = "playlist",
+            // 存的可能是旧对象：每次重画都到 _player.Playlists 里重新拿一遍同名/同一个歌单，
+            // 这样别处加了歌也立刻能看见。
+            Build = () =>
+            {
+                var live = _player?.Playlists?.FirstOrDefault(p => ReferenceEquals(p, playlist))
+                           ?? _player?.Playlists?.FirstOrDefault(p => p.Name == playlist.Name)
+                           ?? playlist;
+                BuildPlaylistPage(live);
+            },
         });
     }
 
@@ -265,27 +304,51 @@ public partial class SpectrumWindow : Window
     private void BuildPlaylistPage(Playlist playlist)
     {
         var local = playlist.Songs.Where(path => !Playlist.IsCloud(path)).ToList();
-        var alive = local.Where(path => { try { return File.Exists(path); } catch { return false; } }).ToList();
+        var aliveSet = new HashSet<string>(local.Where(Exists), StringComparer.OrdinalIgnoreCase);
+        var alive = local.Where(path => aliveSet.Contains(path)).ToList();
         var rows = new List<UIElement>();
         var tagTargets = new List<(Song Song, TextBlock Title, TextBlock Sub)>();
+        int cloudCount = 0;
 
-        foreach (var path in alive)
+        // **按歌单原本的顺序**走，在线歌曲也占一行，而且和本地歌曲一样可以单独设：
+        // 单曲配置是按 Song.Key 存的（本地 "local:路径"，在线 "netease:ID"），在线歌的键
+        // 早就存在存档里了，跟播放时用的也是同一套（SpectrumOptions.Resolve → 按首歌配置）。
+        // 以前这里直接过滤掉在线条目：歌单 8 首、页面上只有 7 行，看起来就像这页没跟着歌单更新。
+        foreach (var path in playlist.Songs)
         {
-            var entry = PerSongSpectrumStore.Get(PerSongSpectrumStore.KeyFor(path));
-            var song = Shell(path, entry);
-            var (row, titleBlock, subBlock) = SongRow(song, entry);
-            rows.Add(row);
-            tagTargets.Add((song, titleBlock, subBlock));
+            if (Playlist.IsCloud(path))
+            {
+                cloudCount++;
+                var entry = PerSongSpectrumStore.Get(path);      // "netease:ID" 本身就是键
+                var song = CloudSong(path, entry);
+                var (row, _, subBlock) = SongRow(song, entry);
+                subBlock.Text = string.IsNullOrWhiteSpace(song.Artist)
+                    ? "在线歌曲"
+                    : song.Artist + " · 在线歌曲";
+                rows.Add(row);
+                continue;
+            }
+            if (!aliveSet.Contains(path)) continue;      // 文件不在了：另外列在下面的「失效歌曲」里
+            var localEntry = PerSongSpectrumStore.Get(PerSongSpectrumStore.KeyFor(path));
+            var localSong = Shell(path, localEntry);
+            var (localRow, titleBlock, localSub) = SongRow(localSong, localEntry);
+            rows.Add(localRow);
+            tagTargets.Add((localSong, titleBlock, localSub));
         }
 
         if (rows.Count == 0)
         {
-            host.Children.Add(Card(NavRow(Badge("♪", null), "没有可以设置本地歌曲", "文件都不在了，或者这个歌单只有在线歌曲",
+            host.Children.Add(Card(NavRow(Badge("♪", null), "这个歌单还没有歌", "先往歌单里加几首歌再来",
                 enabled: false, click: null), topMargin: 0));
         }
         else
         {
             host.Children.Add(Card(ListBody(rows), topMargin: 0));
+            if (cloudCount > 0)
+            {
+                host.Children.Add(SectionHeader(
+                    $"共 {rows.Count} 首 · 其中 {cloudCount} 首是在线歌曲（配置按「在线 ID」存，换歌单也认得）"));
+            }
         }
 
         // 失效歌曲：每歌单最多列 10 条，留在最底下单独一段；删歌不会顺手删配置。
@@ -315,6 +378,46 @@ public partial class SpectrumWindow : Window
         }
 
         FillTags(tagTargets, _renderToken);
+    }
+
+    private static bool Exists(string path)
+    {
+        try { return File.Exists(path); } catch { return false; }
+    }
+
+    /// <summary>在线歌曲：歌单里只存 "netease:ID"。能对上当前视图 / 正在播放的那首就借它的
+    /// 歌名、歌手（还能带封面），对不上就用存档里的名字，再不行显 ID —— 总之这一行得在。</summary>
+    private Song CloudSong(string path, PerSongSpectrum? entry)
+    {
+        long id = Playlist.CloudId(path);
+        var live = FindLive(path);
+        if (live != null) return live;
+        return new Song
+        {
+            Source = SongSource.Netease,
+            Path = path,
+            NeteaseId = id,
+            Title = entry?.Name is { Length: > 0 } name
+                ? name
+                : (id > 0 ? $"网易云 #{id}" : "在线歌曲"),
+            Artist = entry?.Artist ?? "",
+        };
+    }
+
+    private Song? FindLive(string key)
+    {
+        var current = _player?.Current;
+        if (current != null && string.Equals(current.Key, key, StringComparison.OrdinalIgnoreCase))
+            return current;
+        var list = _player?.Songs;
+        if (list != null)
+        {
+            foreach (var song in list)
+            {
+                if (string.Equals(song.Key, key, StringComparison.OrdinalIgnoreCase)) return song;
+            }
+        }
+        return null;
     }
 
     /// <summary>没有标签（或者文件已经不在）时用的"壳"：歌名歌手来自存档，路径决定 Key。</summary>

@@ -37,9 +37,6 @@ public static class KugouLyric
 
     private static readonly HttpClient Http = CreateHttp();
 
-    /// <summary>Songs with no KRC, so a replay does not search again.</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> Misses = new();
-
     public sealed record Hit(string Hash, string Name, string Singer, int Seconds);
 
     private static HttpClient CreateHttp()
@@ -63,21 +60,26 @@ public static class KugouLyric
     public static async Task<LyricDocument?> EnsureAsync(long songId, string title, string artist,
         int expectedSeconds, LyricDocument? baseDoc, TimeSpan? budget = null)
     {
-        var cached = TryCached(songId, baseDoc);
+        var cached = TryCached(songId, baseDoc, expectedSeconds);
         if (cached != null) return cached;
-        if (songId <= 0 || Misses.ContainsKey(songId)) return null;
+        if (songId <= 0 || NegativeCache.Has(songId)) return null;
 
         var work = Task.Run(() =>
         {
             try
             {
-                var doc = Fetch(title, artist, expectedSeconds, baseDoc);
-                if (doc == null) return null;
+                var got = FetchWithRaw(title, artist, expectedSeconds, baseDoc, judge: true);
+                if (got == null) return null;
+                var (doc, raw) = got.Value;
                 // Best-effort cache: a read-only data folder must not make this source report a miss.
                 try
                 {
                     Directory.CreateDirectory(CacheDir);
-                    File.WriteAllText(Path.Combine(CacheDir, songId + ".krc"), Serialize(doc));
+                    // 存**对齐前**的原始 KRC 明文：缓存是证据，不是结论。存对齐后的时间轴，
+                    // 以后读回时闸门看到的是"已经被掰直过的时间"，等于没法复核。
+                    File.WriteAllText(Path.Combine(CacheDir, songId + ".krc"), raw);
+                    // v3 标记：这份缓存具备可复核的原始时间轴。
+                    File.WriteAllText(Path.Combine(CacheDir, songId + ".krc.v3"), "gate-v3");
                 }
                 catch { }
                 return doc;
@@ -94,7 +96,7 @@ public static class KugouLyric
         var result = await work.ConfigureAwait(false);
         if (result == null)
         {
-            Misses.TryAdd(songId, 0);
+            NegativeCache.Add(songId);
             return null;
         }
         QqLyric.CarryTranslations(result, baseDoc);
@@ -102,20 +104,35 @@ public static class KugouLyric
     }
 
     /// <summary>Disk only — the KRC parsed earlier for this song, if any.</summary>
-    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc)
+    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc, int expectedSeconds = 0)
     {
         if (songId <= 0) return null;
         var file = Path.Combine(CacheDir, songId + ".krc");
         try
         {
             if (!File.Exists(file)) return null;
-            var doc = Parse(File.ReadAllText(file));
-            if (doc == null) return null;
-            if (baseDoc != null && !QqLyric.AgreesWith(doc, baseDoc))
+            // 旧版本缓存的时间轴已经是对齐后的结果，原始时间丢了，闸门无法判断它原来是哪一版。
+            // 没有 v3 标记的缓存不再采用（改名留底，不直接删：断网时它至少还是份能看的歌词）。
+            if (!File.Exists(Path.Combine(CacheDir, songId + ".krc.v3")))
             {
+                try { File.Move(file, file + ".bak", overwrite: true); } catch { }
+                return null;
+            }
+            var text = File.ReadAllText(file);
+            var doc = Parse(text);
+            if (doc == null) return null;
+            // 缓存里存的是原始 KRC 明文，译文/罗马音在 [language:] 标签里，读回时要重新挂上。
+            AttachTranslations(doc, text);
+            var report = LyricGate.Judge(doc, baseDoc, expectedSeconds);
+            if (!report.Ok)
+            {
+                LyricGate.Log(songId, "", "kugou:cache", report, 0);
                 try { File.Delete(file); } catch { }
                 return null;
             }
+            // 缓存里存的是**另一版录音**的原始时间时（写入时还没有分段拉齐），这里补上对齐，
+            // 否则每次播放都是那份漂了十几秒的逐字。
+            QqLyric.AlignToBase(doc, baseDoc);
             QqLyric.CarryTranslations(doc, baseDoc);
             return doc;
         }
@@ -128,7 +145,17 @@ public static class KugouLyric
     // ---------- network ----------
 
     public static LyricDocument? Fetch(string title, string artist, int expectedSeconds,
-        LyricDocument? baseDoc)
+        LyricDocument? baseDoc) =>
+        FetchWithRaw(title, artist, expectedSeconds, baseDoc, judge: true)?.Doc;
+
+    /// <summary>
+    /// 抓到一份 KRC，连**原始明文**一起返回（时间和对齐前的完全一致）。
+    ///
+    /// <paramref name="judge"/> 为 false 时不做闸门、不做对齐 —— 并行候选池要把所有来源的候选
+    /// 先收齐再统一打分，不能在这里就"第一个命中的算数"。
+    /// </summary>
+    internal static (LyricDocument Doc, string Raw)? FetchWithRaw(string title, string artist,
+        int expectedSeconds, LyricDocument? baseDoc, bool judge)
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
         var keyword = title.Trim();
@@ -137,8 +164,8 @@ public static class KugouLyric
 
         foreach (var hit in Rank(hits, title, artist, expectedSeconds).Take(4))
         {
-            var doc = FetchByHash(hit.Hash, hit.Seconds, baseDoc);
-            if (doc != null) return doc;
+            var got = FetchByHash(hit.Hash, hit.Seconds, baseDoc, judge);
+            if (got != null) return got;
         }
         return null;
     }
@@ -170,7 +197,8 @@ public static class KugouLyric
         return hits;
     }
 
-    private static LyricDocument? FetchByHash(string hash, int seconds, LyricDocument? baseDoc)
+    private static (LyricDocument Doc, string Raw)? FetchByHash(string hash, int seconds,
+        LyricDocument? baseDoc, bool judge)
     {
         var candidates = new List<(string Id, string Key, int Score)>();
         var searchUrl = "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=" +
@@ -194,13 +222,14 @@ public static class KugouLyric
 
         foreach (var (id, key, _) in candidates.OrderByDescending(c => c.Score).Take(3))
         {
-            var doc = Download(id, key, baseDoc);
-            if (doc != null) return doc;
+            var got = Download(id, key, baseDoc, seconds, judge);
+            if (got != null) return got;
         }
         return null;
     }
 
-    private static LyricDocument? Download(string id, string accessKey, LyricDocument? baseDoc)
+    private static (LyricDocument Doc, string Raw)? Download(string id, string accessKey,
+        LyricDocument? baseDoc, int seconds, bool judge)
     {
         var url = "https://krcs.kugou.com/download?ver=1&client=mobi&id=" + Uri.EscapeDataString(id) +
                   "&accesskey=" + Uri.EscapeDataString(accessKey) + "&fmt=krc&charset=utf8";
@@ -215,13 +244,19 @@ public static class KugouLyric
             var doc = Parse(krc);
             if (doc == null) return null;
             AttachTranslations(doc, krc);
-            if (baseDoc != null && !QqLyric.AgreesWith(doc, baseDoc)) return null;
+            if (!judge) return (doc, krc);
+
+            // 同版本闸门必须在**对齐之前**跑：对齐会把时间轴强行拉到网易云那份上，
+            // 拉完就看不出"这本来是另一版录音"了（《心做し》的 majiko Live 版就是这么混过去的）。
+            var report = LyricGate.Judge(doc, baseDoc, seconds);
+            LyricGate.Log(0, "", "kugou", report, 0);
+            if (!report.Ok) return null;
 
             // Same alignment step as the QRC source: put the words on the NetEase timeline, and keep
             // the estimate beside the cache so a later load lands in the same place.
-            var shift = QqLyric.EstimateShift(doc, baseDoc);
-            if (shift != 0) QqLyric.ApplyShift(doc, shift);
-            return doc;
+            // AlignToBase 在"常数偏移解释不了"时会退化成按锚点分段拉齐（现场版/翻唱版就是这个情况）。
+            QqLyric.AlignToBase(doc, baseDoc);
+            return (doc, krc);
         }
         catch
         {

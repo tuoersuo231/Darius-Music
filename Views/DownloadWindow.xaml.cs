@@ -115,6 +115,8 @@ public partial class DownloadWindow : Window
         var picked = FolderPicker.Pick("选择在线歌曲的下载目录", current);
         if (string.IsNullOrWhiteSpace(picked)) return;
         Apply(s => s.DownloadFolder = picked!);
+        // 换了目录就把新目录里的下载补进索引（旧目录的条目保留，离线照样能放）。
+        try { DownloadIndex.Rebuild(picked); } catch { }
     }
 
     private void OnOpenFolder(object sender, RoutedEventArgs e)

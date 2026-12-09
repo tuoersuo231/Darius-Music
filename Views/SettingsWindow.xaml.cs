@@ -60,6 +60,9 @@ public partial class SettingsWindow : Window
         };
         chkPerspective.Checked += (_, _) => Apply(s => s.Perspective = true);
         chkPerspective.Unchecked += (_, _) => Apply(s => s.Perspective = false);
+        // 透视方向镜像：桌面歌词和播放页共用这一个开关（同一个 LyricMirror 属性）。
+        chkMirror.Checked += (_, _) => Apply(s => s.LyricMirror = true);
+        chkMirror.Unchecked += (_, _) => Apply(s => s.LyricMirror = false);
         rbWenkai.Checked += (_, _) => Apply(s => s.FontFamily = FontResolver.WenKai);
         rbSystem.Checked += (_, _) => Apply(s => s.FontFamily = "Microsoft YaHei UI");
 
@@ -83,6 +86,7 @@ public partial class SettingsWindow : Window
         chkLocked.IsChecked = _settings.Locked;
         chkAboveApps.IsChecked = _settings.OverlayAboveApps;
         chkPerspective.IsChecked = _settings.Perspective;
+        chkMirror.IsChecked = _settings.LyricMirror;
         sldTilt.Value = _settings.TiltAngle;
         sldVp.Value = _settings.VanishingOffset;
         lblVp.Text = $"{_settings.VanishingOffset:0.0}× 列宽";
@@ -186,6 +190,7 @@ public partial class SettingsWindow : Window
         to.Anchor = from.Anchor;
         to.Backdrop = from.Backdrop;
         to.Perspective = from.Perspective;
+        to.LyricMirror = from.LyricMirror;
         to.TiltAngle = from.TiltAngle;
         to.VanishingOffset = from.VanishingOffset;
         to.VisibleLines = from.VisibleLines;

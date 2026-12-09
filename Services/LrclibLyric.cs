@@ -26,9 +26,6 @@ public static class LrclibLyric
 
     private static readonly HttpClient Http = CreateHttp();
 
-    /// <summary>Songs LRCLIB has nothing usable for, so a replay does not search again.</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> Misses = new();
-
     private static HttpClient CreateHttp()
     {
         var client = new HttpClient(new HttpClientHandler
@@ -60,9 +57,9 @@ public static class LrclibLyric
     public static async Task<LyricDocument?> EnsureAsync(long songId, string title, string artist,
         int expectedSeconds, LyricDocument? baseDoc, TimeSpan? budget = null)
     {
-        var cached = TryCached(songId, baseDoc);
+        var cached = TryCached(songId, baseDoc, expectedSeconds);
         if (cached != null) return cached;
-        if (songId <= 0 || string.IsNullOrWhiteSpace(title) || Misses.ContainsKey(songId)) return null;
+        if (songId <= 0 || string.IsNullOrWhiteSpace(title) || NegativeCache.Has(songId)) return null;
 
         var work = Task.Run(() => Fetch(songId, title, artist, expectedSeconds, baseDoc));
         var finished = await Task.WhenAny(work, Task.Delay(budget ?? TimeSpan.FromSeconds(12)))
@@ -71,7 +68,7 @@ public static class LrclibLyric
         var result = await work.ConfigureAwait(false);
         if (result == null)
         {
-            Misses.TryAdd(songId, 0);
+            NegativeCache.Add(songId);
             return null;
         }
         QqLyric.CarryTranslations(result, baseDoc);
@@ -79,7 +76,7 @@ public static class LrclibLyric
     }
 
     /// <summary>Disk only — the lyricsfile downloaded for this song earlier, if any.</summary>
-    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc)
+    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc, int expectedSeconds = 0)
     {
         if (songId <= 0) return null;
         var file = Path.Combine(CacheDir, songId + ".lrclib");
@@ -89,8 +86,10 @@ public static class LrclibLyric
             var raw = File.ReadAllText(file, Encoding.UTF8);
             var doc = Parse(raw);
             if (doc == null) return null;
-            if (!AgreesWith(doc, baseDoc))
+            var report = LyricGate.Judge(doc, baseDoc, expectedSeconds);
+            if (!report.Ok)
             {
+                LyricGate.Log(songId, "", "lrclib:cache", report, 0);
                 try { File.Delete(file); } catch { }
                 return null;
             }
@@ -109,7 +108,7 @@ public static class LrclibLyric
         bool WordSync, bool Instrumental);
 
     internal static LyricDocument? Fetch(long songId, string title, string artist, int expectedSeconds,
-        LyricDocument? baseDoc)
+        LyricDocument? baseDoc, bool judge = true, Action<string>? onRaw = null)
     {
         var hits = Search(title, artist);
         if (hits.Count == 0) return null;
@@ -130,10 +129,17 @@ public static class LrclibLyric
             if (pair == null) continue;
             var (doc, raw) = pair.Value;
             if (doc == null) continue;
-            if (!AgreesWith(doc, baseDoc)) continue;
+            onRaw?.Invoke(raw);
+            if (judge)
+            {
+                // 同版本闸门（比文字更硬的三条：跨度 / 节奏斜率 / 常数偏移）。LRCLIB 是用户上传的，
+                // 同一首歌的 Live、翻唱、伴奏都会挂上来，只比文字挡不住。
+                var report = LyricGate.Judge(doc, baseDoc, expectedSeconds);
+                LyricGate.Log(0, title, "lrclib", report, 0);
+                if (!report.Ok) continue;
+            }
 
-            var shift = QqLyric.EstimateShift(doc, baseDoc);
-            if (shift != 0) QqLyric.ApplyShift(doc, shift);
+            if (judge) QqLyric.AlignToBase(doc, baseDoc);
             if (songId > 0)
             {
                 var target = Path.Combine(CacheDir, songId + ".lrclib");

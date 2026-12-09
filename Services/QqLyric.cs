@@ -60,7 +60,7 @@ public static class QqLyric
     public static async Task<LyricDocument?> EnsureAsync(long songId, string title, string artist,
         LyricDocument? baseDoc, int expectedSeconds = 0, TimeSpan? budget = null)
     {
-        var cached = TryCached(songId, baseDoc);
+        var cached = TryCached(songId, baseDoc, expectedSeconds);
         if (cached != null) return cached;
 
         // The search + lyric round trip runs on its own task so a slow (or blocked) Tencent endpoint
@@ -75,8 +75,7 @@ public static class QqLyric
                 var doc = payload.Doc;
                 // The shift is measured once against the NetEase timeline and stored, so a later load
                 // (even without the base document at hand) puts the words back in the same place.
-                long shift = EstimateShift(doc, baseDoc);
-                if (shift != 0) ApplyShift(doc, shift);
+                long shift = AlignToBase(doc, baseDoc);
                 // Best-effort cache: a read-only data folder must not make this source report a miss.
                 try
                 {
@@ -105,7 +104,7 @@ public static class QqLyric
     }
 
     /// <summary>Disk only — no request. Null when this song has no cached QRC.</summary>
-    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc)
+    public static LyricDocument? TryCached(long songId, LyricDocument? baseDoc, int expectedSeconds = 0)
     {
         var qrcFile = System.IO.Path.Combine(CacheDir, songId + ".qrc");
         var tsFile = System.IO.Path.Combine(CacheDir, songId + ".qrc.ts");
@@ -114,10 +113,12 @@ public static class QqLyric
             if (!File.Exists(qrcFile)) return null;
             var doc = Build(File.ReadAllText(qrcFile), ReadText(tsFile));
             if (doc == null) return null;
-            // A cache written before the "same lyric?" gate existed can hold another language's words;
-            // re-check it here and drop it so the next play fetches a valid one.
-            if (baseDoc != null && !AgreesWith(doc, baseDoc))
+            // 缓存里存的是**原始** QRC（偏移量另外记在 .qrc.shift 里），所以闸门看到的时间轴
+            // 是对齐之前的，能正确判断"这份到底是不是同一版录音"。
+            var report = LyricGate.Judge(doc, baseDoc, expectedSeconds);
+            if (!report.Ok)
             {
+                LyricGate.Log(songId, "", "qq:cache", report, 0);
                 TryDelete(qrcFile);
                 TryDelete(tsFile);
                 TryDelete(System.IO.Path.Combine(CacheDir, songId + ".qrc.shift"));
@@ -125,7 +126,7 @@ public static class QqLyric
             }
             var shiftText = ReadText(System.IO.Path.Combine(CacheDir, songId + ".qrc.shift"));
             if (long.TryParse(shiftText.Trim(), out var shift)) ApplyShift(doc, shift);
-            else ApplyShift(doc, EstimateShift(doc, baseDoc));
+            else AlignToBase(doc, baseDoc);
             CarryTranslations(doc, baseDoc);
             return doc;
         }
@@ -183,10 +184,108 @@ public static class QqLyric
 
     internal static long AlignToBase(LyricDocument doc, LyricDocument? baseDoc)
     {
-        var estimate = Estimate(doc, baseDoc);
-        long shift = estimate.Iqr <= 450 && Math.Abs(estimate.Offset) >= 80 ? estimate.Offset : 0;
-        if (shift != 0) ApplyShift(doc, shift);
-        return shift;
+        // 用字符级锚点拟合（与断句无关）。以前这里靠"整行文字相同"的锚点，断句一变就配不上，
+        // 于是 Estimate 返回 Pairs<8 → 什么都不做 → 一份正确但偏移 1~2 秒的逐字歌词就这么上了屏。
+        var (slope, offset, pairs, residual, coverage) = TextTimeline.Fit(doc, baseDoc);
+        if (pairs < 12 || coverage < 0.5) return 0;
+
+        if (Math.Abs(slope - 1) <= 0.03)
+        {
+            if (Math.Abs(offset) < 80) return 0;
+            ApplyShift(doc, -offset);
+            return offset;
+        }
+
+        // 斜率偏离超过 3%：整首歌被伸缩过（电台剪辑版、变速版）。直接做一次仿射变换，
+        // 比"分段折线"更保守 —— 它只修尺度，不会把两份不同的录音硬掰到一起。
+        ApplyAffine(doc, slope, offset);
+        return offset;
+    }
+
+    /// <summary>把整份文档按 t' = slope·t + offset 重排（行与逐字一起动）。</summary>
+    internal static void ApplyAffine(LyricDocument doc, double slope, double offset)
+    {
+        if (double.IsNaN(slope) || slope <= 0) return;
+        long Map(long t) => Math.Max(0, (long)Math.Round(slope * t + offset));
+        foreach (var line in doc.Lines)
+        {
+            line.StartMs = Map(line.StartMs);
+            line.EndMs = Math.Max(line.StartMs, Map(line.EndMs));
+            foreach (var word in line.Words)
+            {
+                word.StartMs = Map(word.StartMs);
+                word.EndMs = Math.Max(word.StartMs, Map(word.EndMs));
+            }
+        }
+        doc.Lines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+    }
+
+    /// <summary>
+    /// 把候选逐字歌词的时间轴**分段线性地**拉到 baseDoc（网易云行级）的时间上。
+    ///
+    /// 为什么需要：<see cref="EstimateShift"/> 只认"整首歌一个常数偏移"。现场版/翻唱版的录音
+    /// 前奏更长、速度更慢，同一句词的偏移会一路漂 —— 实测《心做し》：酷狗给的是一份
+    /// 「majiko 2017 Live Version」的逐字，文字 100% 一样（所以 <see cref="AgreesWith"/> 放行），
+    /// 但偏移从 +9.3 s 漂到 +23.2 s。常数修不了，结果整首歌词和真正的播放时间差十几秒，
+    /// 屏幕上看起来就是"高亮匀速爬、和唱的对不上"。
+    ///
+    /// 做法：用文字完全相同的行当锚点（候选时间 → 网易云时间），锚点之间线性插值、两端按首尾斜率
+    /// 外推（斜率夹在 0.3~3 之间）。行边界由此落到正确的时间上，行内节奏只是按比例伸缩。
+    /// 返回用到的锚点数（0 = 没动）。
+    /// </summary>
+    internal static int WarpToBase(LyricDocument doc, LyricDocument? baseDoc)
+    {
+        if (baseDoc == null || doc.Lines.Count == 0) return 0;
+        var mine = UniqueLines(doc.Lines);
+        var theirs = UniqueLines(baseDoc.Lines);
+        var anchors = new List<(long Cand, long Base)>();
+        foreach (var (key, line) in mine)
+            if (theirs.TryGetValue(key, out var other)) anchors.Add((line.StartMs, other.StartMs));
+        if (anchors.Count < 5) return 0;
+        anchors.Sort((a, b) => a.Cand.CompareTo(b.Cand));
+
+        // 只留 base 时间也单调递增的锚点：乱序说明对的不是同一段。
+        var clean = new List<(long Cand, long Base)>();
+        foreach (var anchor in anchors)
+            if (clean.Count == 0 || anchor.Base > clean[^1].Base) clean.Add(anchor);
+        if (clean.Count < 5) return 0;
+
+        // 常数偏移就能解释的话，交给 ApplyShift（更准），这里不动。
+        var deltas = clean.Select(a => a.Base - a.Cand).OrderBy(d => d).ToList();
+        long iqr = deltas[(int)(deltas.Count * 0.75)] - deltas[(int)(deltas.Count * 0.25)];
+        if (iqr <= 450) return 0;
+
+        long Map(long t)
+        {
+            if (t <= clean[0].Cand) return Clamp(clean[0].Base + (t - clean[0].Cand) * Slope(clean[0], clean[1]));
+            for (int i = 0; i + 1 < clean.Count; i++)
+            {
+                if (t > clean[i + 1].Cand) continue;
+                return Clamp(clean[i].Base + (t - clean[i].Cand) * Slope(clean[i], clean[i + 1]));
+            }
+            return Clamp(clean[^1].Base + (t - clean[^1].Cand) * Slope(clean[^2], clean[^1]));
+        }
+
+        foreach (var line in doc.Lines)
+        {
+            line.StartMs = Map(line.StartMs);
+            line.EndMs = Math.Max(line.StartMs, Map(line.EndMs));
+            foreach (var word in line.Words)
+            {
+                word.StartMs = Map(word.StartMs);
+                word.EndMs = Math.Max(word.StartMs, Map(word.EndMs));
+            }
+        }
+        doc.Lines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+        return clean.Count;
+
+        static long Clamp(double ms) => (long)Math.Max(0, Math.Round(ms));
+
+        static double Slope((long Cand, long Base) a, (long Cand, long Base) b)
+        {
+            long span = Math.Max(1, b.Cand - a.Cand);
+            return Math.Clamp((b.Base - a.Base) / (double)span, 0.3, 3.0);
+        }
     }
 
     /// <summary>Median offset of the text-matched lines, or 0 when the estimate is not trustworthy.</summary>
@@ -217,6 +316,32 @@ public static class QqLyric
         int tight = deltas.Count(d => Math.Abs(d - median) <= 150);
         long iqr = sorted[(int)(sorted.Count * 0.75)] - sorted[(int)(sorted.Count * 0.25)];
         return new Shift(median, deltas.Count, tight / (double)deltas.Count, iqr);
+    }
+
+    public readonly record struct Fit(double Slope, long Offset, int Pairs, double ResidualMs);
+
+    /// <summary>
+    /// 用「文字完全相同的行」当锚点，对 (候选时间, base 时间) 做**一次全局线性**最小二乘拟合。
+    ///
+    /// 斜率 ≈ 1 说明两份歌词描述的是同一版录音（只是起播点差了常数）；斜率明显偏离 1
+    /// （实测 Live 版《心做し》是 0.89）说明是**另一版录音**：整首歌被拉长或压短了。
+    ///
+    /// <see cref="ResidualMs"/> 是拟合残差的中位数：同一版录音的两份歌词，时间差基本是一个常数
+    /// （残差 100~200 ms，来自各自对齐时的量化）；异版录音的漂移不是纯尺度关系，残差会到 600 ms 以上。
+    /// 这比只看斜率更能分开"母带重制/剪辑差"和"完全另一版录音"。
+    ///
+    /// 注意这里**故意不做分段拟合**：<see cref="WarpToBase"/> 那种分段折线可以把任何两条曲线都
+    /// 拟合到残差≈0，用它当证据等于自己给自己作证。
+    /// </summary>
+    internal static Fit FitTo(LyricDocument doc, LyricDocument? baseDoc)
+    {
+        // 整行文字当锚点太脆：各家断句不一样，实测《骑士精神》110 行只配出 5 个锚点，
+        // 斜率/残差全是噪声。改成字符级 6-gram 锚点（见 TextTimeline），断句怎么变都能配上。
+        var (slope, offset, pairs, residual, coverage) = TextTimeline.Fit(doc, baseDoc);
+        // 能对上的文字不到一半 = 这两份东西根本不可比（不同的歌、或者基准只是残缺片段），
+        // 此时任何斜率/残差都是编出来的，一律当"没测过"。
+        if (coverage < 0.5) return new Fit(1, 0, pairs, 0);
+        return new Fit(slope, offset, pairs, residual);
     }
 
     internal static void ApplyShift(LyricDocument doc, long shift)
@@ -269,7 +394,8 @@ public static class QqLyric
     /// ("願い～あの頃のキミへ～ (MIREI ver.)" is the English version of the Japanese track) — and is
     /// rejected so the overlay never shows another language's words.
     /// </summary>
-    public static Payload? Fetch(string title, string artist, int expectedSeconds = 0, LyricDocument? baseDoc = null)
+    public static Payload? Fetch(string title, string artist, int expectedSeconds = 0,
+        LyricDocument? baseDoc = null, bool judge = true)
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
         // "夜曲（Cover）" / "Lemon (Single Version)" search badly; the bracket text is not part of
@@ -300,7 +426,14 @@ public static class QqLyric
             var roma = Decode(xml.GetValueOrDefault("contentroma", ""));
             var doc = Build(lyric, translation.Length > 0 ? translation : roma);
             if (doc == null) continue;
-            if (!AgreesWith(doc, baseDoc)) continue;
+            if (judge)
+            {
+                // 逐个候选取代以前只比文字的 AgreesWith：文字一样但录音是另一版（Live / 重录）的候选，
+                // 会在这一关被跨度/节奏/偏移三条判据拦下，然后继续试下一个候选。
+                var report = LyricGate.Judge(doc, baseDoc, expectedSeconds);
+                LyricGate.Log(0, title, "qq", report, 0);
+                if (!report.Ok) continue;
+            }
             return new Payload(doc, lyric, translation.Length > 0 ? translation : roma, hit);
         }
         return null;
@@ -377,13 +510,41 @@ public static class QqLyric
 
     public static List<Hit> Search(string keyword, int limit)
     {
-        var url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&cr=1&new_json=1" +
-                  "&p=1&n=" + limit.ToString(CultureInfo.InvariantCulture) +
-                  "&w=" + Uri.EscapeDataString(keyword);
+        // 老的 `soso/fcgi-bin/client_search_cp` 已经废了：不带登录态时返回空 body / 500，
+        // 于是这个源长期"每首歌都问、每首歌都没有"，QRC 这条最强的中文逐字来源等于不存在。
+        // `smartbox_new` 仍然公开，而且一次就给全了我们需要的两个 id：数值 songid（取 QRC 用）
+        // 和 mid（AMLL 的 qq-lyrics/<mid>.ttml 用），所以它同时补上两条路。
         var hits = new List<Hit>();
+        var url = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json" +
+                  "&inCharset=utf-8&outCharset=utf-8&key=" + Uri.EscapeDataString(keyword);
         try
         {
             var text = Http.GetStringAsync(url).GetAwaiter().GetResult();
+            var root = JsonNode.Parse(text);
+            var list = root?["data"]?["song"]?["itemlist"] as JsonArray;
+            if (list == null) return hits;
+            foreach (var node in list)
+            {
+                if (node is not JsonObject song) continue;
+                long id = long.TryParse(song["id"]?.ToString(), out var parsed) ? parsed : 0;
+                if (id <= 0)
+                    id = long.TryParse(song["docid"]?.ToString(), out var doc) ? doc : 0;
+                var name = song["name"]?.GetValue<string>() ?? "";
+                var singer = song["singer"]?.GetValue<string>() ?? "";
+                if (id > 0 && hits.Count < limit)
+                    hits.Add(new Hit(id, song["mid"]?.GetValue<string>() ?? "", name, singer, ""));
+            }
+        }
+        catch { }
+        if (hits.Count >= Math.Min(limit, 3)) return hits;
+
+        // 兜底：老的搜索接口在某些网络/地区仍可用。
+        var fallbackUrl = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&cr=1&new_json=1" +
+                          "&p=1&n=" + limit.ToString(CultureInfo.InvariantCulture) +
+                          "&w=" + Uri.EscapeDataString(keyword);
+        try
+        {
+            var text = Http.GetStringAsync(fallbackUrl).GetAwaiter().GetResult();
             var root = JsonNode.Parse(text);
             var list = root?["data"]?["song"]?["list"] as JsonArray;
             if (list == null) return hits;
@@ -392,14 +553,13 @@ public static class QqLyric
                 if (node is not JsonObject song) continue;
                 long id = song["id"]?.GetValue<long>() ?? 0;
                 if (id <= 0) id = long.TryParse(song["songid"]?.ToString(), out var parsed) ? parsed : 0;
+                if (id <= 0 || hits.Any(h => h.Id == id)) continue;
                 var name = song["title"]?.GetValue<string>() ?? song["name"]?.GetValue<string>() ?? "";
                 var singers = string.Join("/", (song["singer"] as JsonArray ?? new JsonArray())
                     .Select(s => s?["name"]?.GetValue<string>() ?? "").Where(s => s.Length > 0));
                 var interval = song["interval"]?.GetValue<int>() ?? 0;
-                var intervalText = interval > 0
-                    ? TimeSpan.FromSeconds(interval).ToString(@"mm\:ss")
-                    : "";
-                if (id > 0) hits.Add(new Hit(id, song["mid"]?.GetValue<string>() ?? "", name, singers, intervalText));
+                var intervalText = interval > 0 ? TimeSpan.FromSeconds(interval).ToString(@"mm\:ss") : "";
+                hits.Add(new Hit(id, song["mid"]?.GetValue<string>() ?? "", name, singers, intervalText));
             }
         }
         catch { }

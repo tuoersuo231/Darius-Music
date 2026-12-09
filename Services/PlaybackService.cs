@@ -366,6 +366,9 @@ public sealed class PlaybackService : IDisposable
     /// <summary>QA counter: how often the 0:00 "nothing opened" retry had to fire.</summary>
     public int OpenRetries { get; private set; }
 
+    /// <summary>QA/诊断：当前装载的源（本地路径或 http 地址），没装载时为 null。</summary>
+    public string? DebugPendingSource => _pendingUri?.IsFile == true ? _pendingUri.LocalPath : _pendingUri?.ToString();
+
     /// <summary>Silences the current track immediately.</summary>
     public void Stop()
     {
@@ -378,6 +381,31 @@ public sealed class PlaybackService : IDisposable
         _playing = false;
         _opened = false;
         _anchorMs = 0;
+        _watch.Restart();
+        StateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 彻底卸载当前媒体（连 Source 一起清掉）。
+    /// <para>在线曲解析失败时必须用它而不是 <see cref="Stop"/>：Stop 只是暂停，上一首还挂在
+    /// 播放器里 —— 点播放会响起上一首、它放完还会自动跳下一首，而界面上是那首打不开的歌。
+    /// 清掉之后这个会话就是"什么都没有"，不会再出声、也不会再触发 Ended。</para>
+    /// </summary>
+    public void Clear(string? failure = null)
+    {
+        _playWatch?.Stop();
+        _openWatch?.Stop();
+        _playNudges = 0;
+        _playWaits = 0;
+        try { _player.Pause(); } catch { }
+        try { _player.Source = null; } catch { }
+        _playing = false;
+        _opened = false;
+        _pendingUri = null;
+        _pendingPlay = false;
+        _pendingSeekMs = 0;
+        _anchorMs = 0;
+        Failure = failure;
         _watch.Restart();
         StateChanged?.Invoke();
     }

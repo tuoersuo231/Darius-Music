@@ -65,6 +65,9 @@ public sealed class PlayerController : IDisposable
     /// <summary>True while the list shows online search results instead of a local collection.</summary>
     public bool IsOnlineView { get; private set; }
 
+    /// <summary>QA/诊断：播放器当前装载的源（本地路径或 http 地址）。</summary>
+    public string? DebugPlaybackSource => Playback.DebugPendingSource;
+
     /// <summary>The keyword the online view was last searched with. Unlike <see cref="OnlineKeyword"/>
     /// this survives leaving the view, so clicking 在线搜索 again (or coming back from 本地音乐)
     /// restores the search instead of wiping it.</summary>
@@ -88,6 +91,15 @@ public sealed class PlayerController : IDisposable
     public PlayerController(AppSettings settings)
     {
         Settings = settings;
+        // 下载索引：先把下载目录里已有的（带 [id] 后缀的）文件补进来，离线时在线歌也能直接播本地。
+        try { DownloadIndex.Rebuild(settings.ResolvedDownloadFolder); } catch { }
+        // 音频仲裁要音频，而匿名直链取不到（多数歌要登录）。播放器本来就有一套 LX 取流，
+        // 这里把它借给 LyricFacts，仲裁才能在本机把歌真的下下来量一遍。
+        LyricFacts.StreamResolver = song =>
+        {
+            try { return ResolveStreamAsync(song, CancellationToken.None).GetAwaiter().GetResult(); }
+            catch { return null; }
+        };
         Playback.Volume = settings.Volume;
         Playback.StateChanged += () =>
         {
@@ -832,6 +844,16 @@ public sealed class PlayerController : IDisposable
         string? source = song.Path;
         if (song.Source == SongSource.Netease)
         {
+            // 先看本地：这首要是在本程序里下载过，直接播那个文件 —— 断网也照放，而且根本不会
+            // 去解析流地址（也就不会出现"联网失败于是整首放不出来"）。没下载过才联网。
+            var localPath = DownloadIndex.PathFor(song.NeteaseId);
+            if (localPath != null)
+            {
+                Playback.Open(song, localPath);
+                _ = LoadLyricsAsync(song);
+                return;
+            }
+
             // Cloud rows carry an id, not an address: resolve one (cached until its own expiry) on the
             // thread pool so the UI keeps painting while the request is in flight.
             NeteaseApi.Cookie = Settings.NeteaseCookie;
@@ -842,7 +864,11 @@ public sealed class PlayerController : IDisposable
                 if (cts.IsCancellationRequested || !ReferenceEquals(Current, song)) return;
                 if (url == null)
                 {
-                    Notice = _lastStreamError ?? NeteaseApi.LastError ?? "这首曲子当前无法播放";
+                    // 放不了就停在放不了：把播放器里的上一首彻底卸掉 —— 否则点播放会响起上一首，
+                    // 它放完还会自动跳到下一首，而屏幕上是这首打不开的歌的封面。
+                    var message = _lastStreamError ?? NeteaseApi.LastError ?? "这首曲子当前无法播放";
+                    Playback.Clear(message);
+                    Notice = message;
                     StateChanged?.Invoke();
                     return;
                 }
@@ -954,6 +980,8 @@ public sealed class PlayerController : IDisposable
         }
 
         if (Settings.AddDownloadedToLibrary) AddToLibrarySilently(result.Path);
+        // 登记到下载索引：下次播这首（尤其是断网时）直接用这个本地文件，不再去解析流地址。
+        DownloadIndex.Register(song.NeteaseId, result.Path);
         LastDownloadPath = result.Path;
         Notice = "已下载到 " + folder + "：" + Path.GetFileName(result.Path);
         StateChanged?.Invoke();
@@ -985,6 +1013,7 @@ public sealed class PlayerController : IDisposable
         var result = await NeteaseDownload.SaveAsync(song, folder, Settings.NeteaseQuality, urlOverride: url);
         if (!result.Ok || result.Path == null) return (false, result.Error ?? "下载失败", null);
         if (Settings.AddDownloadedToLibrary) AddToLibrarySilently(result.Path);
+        DownloadIndex.Register(song.NeteaseId, result.Path);
         LastDownloadPath = result.Path;
         return (true, null, result.Path);
     }
@@ -1265,15 +1294,19 @@ public sealed class PlayerController : IDisposable
     {
         var file = Path.Combine(AppPaths.DataDir, "lyrics", cloudId + ".lrc");
         var marker = Path.Combine(AppPaths.DataDir, "lyrics", cloudId + ".v2");
+        // 索引（歌名/歌手/各平台 id → TTML）1.7 MB，启动后台拉一次就够，这里只是保证它被排上。
+        AmllIndex.Warm();
         // 第二源「已经问过」的记号：没有它的歌才会去联网，避免每次播放都多一次搜索。
         var secondSource = Path.Combine(AppPaths.DataDir, "lyrics", cloudId + ".qsb");
         LyricDocument? cached = TryReadLyric(file);
+        int secondsForGate = (int)song.Duration.TotalSeconds;
 
-        // 第二源的词级缓存最优先：命中连网易云都不用问。AMLL（按 id 取，带译文/罗马音）先于 QRC。
-        var wordLevel = AmllLyrics.TryCached(cloudId, cached)
-                        ?? KugouLyric.TryCached(cloudId, cached)
-                        ?? QqLyric.TryCached(cloudId, cached)
-                        ?? LrclibLyric.TryCached(cloudId, cached)
+        // 第二源的词级缓存最优先：命中连网易云都不用问。AMLL（按 id + 按名字查四个目录，带译文/罗马音）
+        // 先于 QRC。每个 TryCached 都要过同版本闸门，所以这里必须把时长带上，否则"跨度"判据失效。
+        var wordLevel = AmllLyrics.TryCached(cloudId, song.DisplayTitle, song.DisplayArtist, secondsForGate, cached)
+                        ?? KugouLyric.TryCached(cloudId, cached, secondsForGate)
+                        ?? QqLyric.TryCached(cloudId, cached, secondsForGate)
+                        ?? LrclibLyric.TryCached(cloudId, cached, secondsForGate)
                         ?? LocalAlign.TryCached(cloudId, cached);
         if (wordLevel != null) return wordLevel;
         if (cached is { Lines.Count: > 0 })
@@ -1281,7 +1314,9 @@ public sealed class PlayerController : IDisposable
             if (cached.HasWordTiming) return cached;
             // 第二源"已经问过"只代表不再联网。本地对齐不是网络源，模型可能是后来才装上的，
             // 所以这里还要试一次，否则装模型之前放过的歌永远不会被对齐。
-            if (IsFresh(secondSource, 7))
+            // 一天太长了：一次网络抖动就会让这首歌整天不再联网问源（批量体检时实测过，
+            // 前一天问失败的歌第二天还在均分）。6 小时后自动重来一次，代价只是几个请求。
+            if (IsFresh(secondSource, 0.25))
             {
                 ScheduleLocalAlign(cloudId, song, cached);
                 return cached;
@@ -1346,7 +1381,7 @@ public sealed class PlayerController : IDisposable
         try
         {
             var doc = await FetchWordLevelAsync(cloudId, song, baseDoc, seconds, tried).ConfigureAwait(false);
-            LogLyric(song, cloudId, doc, tried, watch.ElapsedMilliseconds);
+            // 选源日志（含 scoreboard）已经在 FetchWordLevelAsync 里写过一行，这里不再重复记。
             if (doc == null)
             {
                 // 四个源都没有 → 才是 D 方案允许调度的时刻，也才是记"问过了"的时刻。
@@ -1395,76 +1430,258 @@ public sealed class PlayerController : IDisposable
     }
 
     /// <summary>
-    /// 逐字来源依次尝试：AMLL（按 id 取，带译文/罗马音）→ 酷狗 KRC（按 hash 对，最不容易串版本）→
-    /// 腾讯 QRC（按歌名搜）→ LRCLIB（海外曲库，词级时间）。一个来源没有、或者拿到的候选过不了闸，
-    /// 就继续下一个；全都不行返回 null，界面上仍是网易云那份文字 + 收短后的均分动画。
+    /// 逐字来源：**并行**把四家全问一遍，收齐候选后统一打分（<see cref="LyricScorer"/>），
+    /// 分数够了才用；不够就先取一段**音频证据**再判一次，仍不够就交给本地对齐。
+    ///
+    /// 以前这里是"串行 + 先到先得"：第一个回来的源哪怕串了版本也直接上屏，而且永远轮不到后面的
+    /// 源出场——这就是"明明有正确源却没被采用"的根因。
     /// </summary>
-    private async Task<LyricDocument?> FetchWordLevelAsync(long cloudId, Song song, LyricDocument baseDoc,
+    private async Task<LyricDocument?> FetchWordLevelAsync(long cloudId, Song song, LyricDocument? baseDoc,
         int seconds, List<string>? tried = null)
     {
         tried ??= new List<string>();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var quality = Settings.NeteaseQuality;
+        var title = song.DisplayTitle;
+        var artist = song.DisplayArtist;
 
-        LyricDocument? doc = null;
-        try { doc = await AmllLyrics.EnsureAsync(cloudId, baseDoc, TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+        // 事实层：真实时长（读媒体头，不解码）。0 表示读不出来，所有时长判据自动降级。
+        var facts = LyricFacts.Probe(song, quality);
+
+        var pool = new System.Collections.Concurrent.ConcurrentBag<LyricCandidate>();
+        var tasks = new[]
+        {
+            Task.Run(() => Collect(pool, "amll", tried,
+                () => AmllLyrics.FetchPool(cloudId, title, artist, seconds)
+                    .Select(c => (c.Doc, c.Raw, c.Path)).ToList())),
+            Task.Run(() => Collect(pool, "kugou", tried,
+                () => FromOne(FetchKugouRaw(title, artist, seconds)))),
+            Task.Run(() => Collect(pool, "qq", tried, () => FromOne(FetchQqRaw(title, artist, seconds)))),
+            Task.Run(() => Collect(pool, "lrclib", tried, () => FromOne(FetchLrclibRaw(title, artist, seconds)))),
+        };
+
+        await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(TimeSpan.FromSeconds(24))).ConfigureAwait(false);
+        var candidates = pool.ToList();
+
+        // 人工指定（data\lyrics\override\<id>.txt）优先于任何算法。
+        var forced = LyricDecisionStore.ReadOverride(cloudId);
+        if (forced == "off")
+        {
+            Trace($"override id={cloudId} off");
+            Touch(Path.Combine(AppPaths.DataDir, "lyrics", cloudId + ".qsb"));
+            return null;
+        }
+
+        var decision = LyricScorer.Choose(candidates, baseDoc, facts.DurationMs, null);
+
+        // QA/调参开关：DARIUS_LYRIC_FORCE_AUDIO=1 时无论结论够不够硬都算一遍音频证据，
+        // 这样"音频这条判据到底有没有分辨力"可以拿真实歌曲量出来，而不是拍脑袋。
+        bool forceAudio = Environment.GetEnvironmentVariable("DARIUS_LYRIC_FORCE_AUDIO") == "1";
+
+        // 结论不够硬、而且还有没用过的证据 → 解码这一段音频再判一次。
+        if ((decision.Winner == null && decision.NeedsAudio || forceAudio) && candidates.Count > 0)
+        {
+            var probe = watch.ElapsedMilliseconds;
+            var audio = await Task.Run(() => LyricFacts.Load(song, quality, allowDownload: true, log: Trace))
+                .ConfigureAwait(false);
+            if (audio is { HasEnvelope: true })
+            {
+                Trace($"audio-arbitrate id={cloudId} frames={audio.Onsets.Length} " +
+                      $"({watch.ElapsedMilliseconds - probe}ms)");
+                decision = LyricScorer.Choose(candidates, baseDoc, facts.DurationMs, audio);
+
+                // QA：把同一份歌词整体平移 30 秒再打分，用来看这条判据到底有没有分辨力
+                // （正确对齐 vs 故意错位，两个分数必须拉开）。
+                if (Environment.GetEnvironmentVariable("DARIUS_LYRIC_AUDIO_AB") == "1")
+                {
+                    var sample = candidates.FirstOrDefault(c => c.Doc.HasWordTiming);
+                    if (sample != null)
+                    {
+                        var real = AudioEvidence.Score(sample.Doc, audio.Onsets);
+                        var fake = AudioEvidence.Score(ShiftCopy(sample.Doc, 30000), audio.Onsets);
+                        Trace($"audio-AB id={cloudId} real hit={real.Hit:0.000} off={real.OffsetMs} " +
+                              $"score={real.Score:0.000} | +30s hit={fake.Hit:0.000} score={fake.Score:0.000}");
+                    }
+                }
+            }
+            else if (forceAudio)
+            {
+                Trace($"audio-unavailable id={cloudId} force={forceAudio}");
+            }
+        }
+
+        if (forced.Length > 0 && forced != "off")
+        {
+            var pick = candidates.FirstOrDefault(c => c.Source == forced && c.Doc.HasWordTiming);
+            if (pick != null)
+            {
+                decision.Winner = pick;
+                decision.Reason = "override:" + forced;
+            }
+        }
+
+        var winner = decision.Winner?.Doc;
+        if (winner != null)
+        {
+            if (baseDoc != null && !decision.BaseTrusted)
+            {
+                // 网易云的基准本身就是错的版本：它自己的行时间不能信，但它带的译文/罗马音还是有用的。
+                // 于是按逐字源把它的行时间重排一遍（文字相同的行直接取逐字源的时间，其余插值）。
+                int repaired = LyricScorer.RepairBase(baseDoc, winner);
+                Trace($"base-repair id={cloudId} matched={repaired}");
+            }
+            else if (baseDoc != null)
+            {
+                QqLyric.AlignToBase(winner, baseDoc);
+            }
+            CacheWinner(cloudId, decision.Winner!);
+        }
+
+        LyricDecisionStore.Save(cloudId, title, decision);
+        LyricGate.Log(cloudId, title, "pool:" + (decision.Winner?.Source ?? "none"), new GateReport(
+            winner != null, decision.Reason, decision.Winner?.SpanMs ?? 0, decision.Winner?.ShiftMs ?? 0,
+            decision.Winner?.Slope ?? 1, decision.Winner?.Pairs ?? 0), watch.ElapsedMilliseconds);
+        LogLyric(song, cloudId, winner, tried, watch.ElapsedMilliseconds, decision);
+        return winner;
+    }
+
+    /// <summary>QA 用：把一份歌词整体平移若干毫秒（行时间和逐字时间一起动）。</summary>
+    private static LyricDocument ShiftCopy(LyricDocument source, long deltaMs)
+    {
+        var copy = new LyricDocument { Title = source.Title, Artist = source.Artist };
+        foreach (var line in source.Lines)
+        {
+            var clone = new LyricLine
+            {
+                StartMs = Math.Max(0, line.StartMs + deltaMs),
+                EndMs = Math.Max(0, line.EndMs + deltaMs),
+                Text = line.Text,
+                Translation = line.Translation,
+                Romanization = line.Romanization,
+                WordsEstimated = line.WordsEstimated,
+            };
+            foreach (var word in line.Words)
+                clone.Words.Add(new LyricWord
+                {
+                    Text = word.Text,
+                    StartMs = Math.Max(0, word.StartMs + deltaMs),
+                    EndMs = Math.Max(0, word.EndMs + deltaMs),
+                    StartOffset = word.StartOffset,
+                    EndOffset = word.EndOffset,
+                });
+            copy.Lines.Add(clone);
+        }
+        return copy;
+    }
+
+    private static List<(LyricDocument Doc, string Raw, string Origin)> FromOne(
+        (LyricDocument Doc, string Raw, string Origin)? got) =>
+        got == null
+            ? new List<(LyricDocument, string, string)>()
+            : new List<(LyricDocument, string, string)> { got.Value };
+
+    /// <summary>酷狗 KRC：不做闸门、不对齐，把原始明文一起返回。</summary>
+    private static (LyricDocument Doc, string Raw, string Origin)? FetchKugouRaw(string title, string artist,
+        int seconds)
+    {
+        var got = KugouLyric.FetchWithRaw(title, artist, seconds, null, judge: false);
+        return got == null ? null : (got.Value.Doc, got.Value.Raw, "kugou");
+    }
+
+    /// <summary>腾讯 QRC：同样只抓不定性。</summary>
+    private static (LyricDocument Doc, string Raw, string Origin)? FetchQqRaw(string title, string artist,
+        int seconds)
+    {
+        var payload = QqLyric.Fetch(title, artist, seconds, null, judge: false);
+        return payload == null ? null : (payload.Doc, payload.Lyric, "qq:" + payload.Hit.Mid);
+    }
+
+    private static (LyricDocument Doc, string Raw, string Origin)? FetchLrclibRaw(string title, string artist,
+        int seconds)
+    {
+        string raw = "";
+        var doc = LrclibLyric.Fetch(0, title, artist, seconds, null, judge: false, onRaw: r => raw = r);
+        return doc == null ? null : (doc, raw, "lrclib");
+    }
+
+    /// <summary>并行池的一格：抓、塞进池、记一行日志。任何异常都只算"这个源没有"。</summary>
+    private static void Collect(System.Collections.Concurrent.ConcurrentBag<LyricCandidate> pool, string source,
+        List<string> tried, Func<List<(LyricDocument Doc, string Raw, string Origin)>> fetch)
+    {
+        int count = 0;
+        try
+        {
+            foreach (var (doc, raw, origin) in fetch())
+            {
+                pool.Add(new LyricCandidate { Source = source, Doc = doc, Raw = raw, Origin = origin });
+                count++;
+            }
+        }
         catch { }
-        tried.Add(doc != null ? "amll+" : "amll-");
+        lock (tried) tried.Add(count > 0 ? source + "+" : source + "-");
+    }
 
-        if (doc == null)
+    /// <summary>把赢家的原始载荷落进缓存 —— 缓存存的是**证据**（未对齐的原文），不是结论。</summary>
+    private static void CacheWinner(long cloudId, LyricCandidate winner)
+    {
+        try
         {
-            try
+            var dir = Path.Combine(AppPaths.DataDir, "lyrics");
+            Directory.CreateDirectory(dir);
+            switch (winner.Source)
             {
-                doc = await KugouLyric
-                    .EnsureAsync(cloudId, song.DisplayTitle, song.DisplayArtist, seconds, baseDoc,
-                        TimeSpan.FromSeconds(15))
-                    .ConfigureAwait(false);
+                case "amll":
+                    if (winner.Origin.Length > 0) AmllLyrics.Commit(cloudId, winner.Origin, winner.Raw);
+                    break;
+                case "kugou":
+                    File.WriteAllText(Path.Combine(dir, cloudId + ".krc"), winner.Raw);
+                    File.WriteAllText(Path.Combine(dir, cloudId + ".krc.v3"), "gate-v3");
+                    break;
+                case "qq":
+                    File.WriteAllText(Path.Combine(dir, cloudId + ".qrc"), winner.Raw);
+                    break;
+                case "lrclib":
+                    File.WriteAllText(Path.Combine(dir, cloudId + ".lrclib"), winner.Raw);
+                    break;
             }
-            catch { }
-            tried.Add(doc != null ? "kugou+" : "kugou-");
         }
-
-        if (doc == null)
-        {
-            try
-            {
-                doc = await QqLyric
-                    .EnsureAsync(cloudId, song.DisplayTitle, song.DisplayArtist, baseDoc, seconds,
-                        TimeSpan.FromSeconds(20))
-                    .ConfigureAwait(false);
-            }
-            catch { }
-            tried.Add(doc != null ? "qq+" : "qq-");
-        }
-
-        if (doc == null)
-        {
-            try
-            {
-                doc = await LrclibLyric
-                    .EnsureAsync(cloudId, song.DisplayTitle, song.DisplayArtist, seconds, baseDoc,
-                        TimeSpan.FromSeconds(14))
-                    .ConfigureAwait(false);
-            }
-            catch { }
-            tried.Add(doc != null ? "lrclib+" : "lrclib-");
-        }
-        return doc;
+        catch { }
     }
 
     /// <summary>What the second-source chain actually did, one line per song: which sources were tried
-    /// (<c>+</c> hit / <c>-</c> miss), what the winner produced, and how long it took.</summary>
-    private static void LogLyric(Song song, long cloudId, LyricDocument? doc, List<string> tried, long elapsedMs)
+    /// (<c>+</c> hit / <c>-</c> miss), what the winner produced, and how long it took.
+    /// 后接一行 scoreboard：每个候选的总分与五项特征，以及被硬否决的原因。</summary>
+    private static void LogLyric(Song song, long cloudId, LyricDocument? doc, List<string> tried, long elapsedMs,
+        LyricDecision? decision = null)
     {
         try
         {
             var line = doc == null
                 ? $"{DateTime.Now:MM-dd HH:mm:ss} id={cloudId} '{song.DisplayTitle}' {string.Join(" ", tried)} " +
-                  $"-> none ({elapsedMs}ms)"
+                  $"-> none ({elapsedMs}ms) {decision?.Reason}"
                 : $"{DateTime.Now:MM-dd HH:mm:ss} id={cloudId} '{song.DisplayTitle}' {string.Join(" ", tried)} " +
                   $"-> lines={doc.Lines.Count} words={doc.Lines.Count(l => l.Words.Count > 0)} " +
-                  $"tr={doc.Lines.Count(l => l.Translation.Length > 0)} ({elapsedMs}ms)";
+                  $"tr={doc.Lines.Count(l => l.Translation.Length > 0)} ({elapsedMs}ms) " +
+                  $"src={decision?.Winner?.Source} conf={decision?.Confidence:0.00} " +
+                  $"base={(decision?.BaseTrusted == true ? "ok" : "suspect")}" +
+                  $"{(decision?.AudioUsed == true ? " audio" : "")}";
             var path = Path.Combine(AppPaths.DataDir, "lyrics.log");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.AppendAllText(path, line + Environment.NewLine);
+            if (decision != null && decision.All.Count > 0)
+                File.AppendAllText(path, $"    scores: {decision.Scoreboard()}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    /// <summary>调试痕迹写进 lyrics.log：选源这条链上每一步都要能看到，不然"为什么没逐字"只能靠猜。</summary>
+    private static void Trace(string message)
+    {
+        try
+        {
+            var path = Path.Combine(AppPaths.DataDir, "lyrics.log");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.AppendAllText(path, $"{DateTime.Now:MM-dd HH:mm:ss} {message}{Environment.NewLine}");
         }
         catch { }
     }
@@ -1519,6 +1736,8 @@ public sealed class PlayerController : IDisposable
     /// <summary>Repeat-one restarts the same track, otherwise the queue advances.</summary>
     private void OnTrackEnded()
     {
+        // 打不开的曲子不该"被放完"：媒体失败时保持原地，绝不自动跳到下一首。
+        if (Playback.Failure != null) return;
         if (Mode == PlayMode.RepeatOne && Current != null)
         {
             Playback.Seek(0);

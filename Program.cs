@@ -140,6 +140,16 @@ public static class Program
             RunWordLevelTest(args);
             return;
         }
+        if (args.Contains("--audio-lyric-test"))
+        {
+            RunAudioLyricTest(args);
+            return;
+        }
+        if (args.Contains("--bulk-audit"))
+        {
+            RunBulkAudit(args, settings);
+            return;
+        }
         if (args.Contains("--spectrum-test"))
         {
             RunSpectrumTest(args, settings);
@@ -1660,12 +1670,64 @@ public static class Program
             File.WriteAllLines(Arg(args, "--report") ?? "lrc-dump.txt", dump);
             return;
         }
+        if (args.Contains("--dl-index"))
+        {
+            // 下载索引验收：只认下载目录里带 [id] 后缀的文件；命中就直接播本地，删掉文件就退回联网。
+            string dir = Arg(args, "--dl-index") ?? ".";
+            Directory.CreateDirectory(dir);
+            string folder = Path.Combine(dir, "dl");
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            Directory.CreateDirectory(folder);
+            string hit = Path.Combine(folder, "Test Song - Test Artist [123456789].mp3");
+            File.WriteAllBytes(hit, new byte[64 * 1024]);
+            File.WriteAllBytes(Path.Combine(folder, "User Own Track.mp3"), new byte[64 * 1024]);
+
+            var dlLines = new List<string>();
+            int n = Services.DownloadIndex.Rebuild(folder);
+            dlLines.Add($"rebuild={n} {Services.DownloadIndex.DebugDump()}");
+            dlLines.Add($"hit  -> {Services.DownloadIndex.PathFor(123456789) ?? "(miss)"}");
+            dlLines.Add($"miss -> {Services.DownloadIndex.PathFor(999999) ?? "(miss)"}");
+
+            // 播放路径：一个在线行 + 索引命中，装载的源必须就是这个本地文件（不联网）。
+            var probeSettings = new AppSettings { DownloadFolder = folder };
+            var probe = new PlayerController(probeSettings);
+            var cloudSong = new Models.Song
+            {
+                Source = Models.SongSource.Netease,
+                NeteaseId = 123456789,
+                Title = "Test Song",
+                Artist = "Test Artist",
+            };
+            _ = probe.PlayAsync(cloudSong);
+            dlLines.Add($"play source -> {probe.DebugPlaybackSource ?? "(none)"}");
+            probe.Playback.Clear(null);
+
+            File.Delete(hit);
+            dlLines.Add($"after delete -> {Services.DownloadIndex.PathFor(123456789) ?? "(miss)"}");
+
+            // 放不了就停在放不了：Clear() 之后播放器里什么都不剩（旧媒体连源一起卸掉），
+            // 这样既不会响起上一首，也不会在旧媒体"放完"时自动跳下一首。
+            probe.Playback.Failure = "forced-failure";
+            probe.Playback.Clear("forced-failure");
+            dlLines.Add($"clear -> source={(probe.DebugPlaybackSource ?? "(none)")} " +
+                        $"failure={probe.Playback.Failure ?? "(none)"} opened={probe.Playback.IsOpened}");
+            File.WriteAllLines(Path.Combine(dir, "dl-index.txt"), dlLines);
+            return;
+        }
+
         if (args.Contains("--overlay-qa"))
         {
             // Renders the desktop overlay's own visual tree to a PNG (no screen capture), so a blank
             // overlay can be told apart from a transparent one.
             string qaDir = Arg(args, "--overlay-qa") ?? ".";
             Directory.CreateDirectory(qaDir);
+            // QA：桌面歌词自己的透视 A/B。--overlay-persp 打开 3D，--overlay-mirror 再翻透视方向，
+            // 用来对帐"桌面歌词翻转后透视是不是和播放页/未翻时一致"。
+            if (args.Contains("--overlay-persp"))
+            {
+                settings.Perspective = true;
+                settings.LyricMirror = args.Contains("--overlay-mirror");
+            }
             var qaController = new PlayerController(settings);
             var (qaDocContent, qaSongObj) = QaContent();
             qaController.LoadDemo(qaDocContent, qaSongObj);
@@ -1686,6 +1748,67 @@ public static class Program
                           $"plane={qaController.Lyrics == null} {qaWindow.DebugStackState} {qaWindow.DebugInkState}");
             }
             File.WriteAllLines(Path.Combine(qaDir, "overlay.txt"), notes);
+            if (args.Contains("--flip-order"))
+            {
+                // 「消失时还是原透视，出现时才换成翻转后的」——桌面歌词这条路径单独验：
+                // 先拍快照（旧透视），再把新透视应用下去，出场帧必须还是旧的。
+                settings.LyricMirror = false;
+                qaWindow.ApplySettings(settings);
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(400);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "order-before.png"));
+                qaWindow.PlayFlipSpin();
+                settings.LyricMirror = true;
+                qaWindow.ApplySettings(settings);
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(120);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "order-exit.png"));
+                notes.Add("order exit: " + qaWindow.DebugSpinState);
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(650);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "order-in.png"));
+                notes.Add("order in: " + qaWindow.DebugSpinState);
+                File.WriteAllLines(Path.Combine(qaDir, "overlay.txt"), notes);
+            }
+            if (args.Contains("--flip"))
+            {
+                // 桌面歌词的翻转过场验收：
+                // 1) 先拍"没翻"的基准帧；2) 冻结在出画/入画中段各抓一帧；
+                // 3) 跑一次真过场（0.3 + 0.1 + 0.6 s），结束再拍一张 —— 前后必须一模一样，
+                //    不一样就说明过场把透视/位置改坏了。
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(300);
+                qaWindow.DebugEndFlipSpin();
+                PumpFrames(250);
+                // 每次拍照前都把进度钉回同一个位置：逐字高亮是跟时间走的，不钉住的话
+                // "翻转前/翻转后"两张图的差异会全是歌词唱过去了，不是渲染变了。
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(200);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "overlay-before.png"));
+                notes.Add("before: " + qaWindow.DebugSpinState);
+                // 第二条基准：不翻转，再钉一次同一位置拍一张。两张基准之间如果也有差异，
+                // 那差异就是逐字高亮自己的缓动，不是翻转造成的（否则会冤枉翻转）。
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(250);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "overlay-before2.png"));
+                qaWindow.DebugSetFlipAngle(150);
+                PumpFrames(250);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "overlay-flip-out.png"));
+                notes.Add("flip freeze 150ms: " + qaWindow.DebugSpinState);
+                qaWindow.DebugSetFlipAngle(700);
+                PumpFrames(250);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "overlay-flip-in.png"));
+                notes.Add("flip freeze 700ms: " + qaWindow.DebugSpinState);
+                qaWindow.DebugEndFlipSpin();
+                PumpFrames(200);
+                qaWindow.PlayFlipSpin();
+                PumpFrames(1300);
+                qaWindow.SetDemoPosition(17500);
+                PumpFrames(250);
+                qaWindow.RenderPreview(Path.Combine(qaDir, "overlay-after.png"));
+                notes.Add("after live spin: " + qaWindow.DebugSpinState);
+                File.WriteAllLines(Path.Combine(qaDir, "overlay.txt"), notes);
+            }
             qaWindow.Close();
             return;
         }
@@ -3274,8 +3397,8 @@ public static class Program
         catch { }
 
         // 四个源全部真问一遍（不看是否已经命中），否则表格里的 "-" 分不清是"没有"还是"没问"。
-        var amll = TryCall(() => Services.AmllLyrics.EnsureAsync(song.NeteaseId, baseDoc,
-            TimeSpan.FromSeconds(10)));
+        var amll = TryCall(() => Services.AmllLyrics.EnsureAsync(song.NeteaseId, song.DisplayTitle,
+            song.DisplayArtist, seconds, baseDoc, TimeSpan.FromSeconds(12)));
         var kugou = TryCall(() => Services.KugouLyric.EnsureAsync(song.NeteaseId, song.DisplayTitle,
             song.DisplayArtist, seconds, baseDoc, TimeSpan.FromSeconds(15)));
         var qq = TryCall(() => Services.QqLyric.EnsureAsync(song.NeteaseId, song.DisplayTitle,
@@ -3300,7 +3423,8 @@ public static class Program
                     song.DisplayArtist, seconds, null, TimeSpan.FromSeconds(15)))
                 ?? TryCall(() => Services.QqLyric.EnsureAsync(song.NeteaseId, song.DisplayTitle,
                     song.DisplayArtist, null, seconds, TimeSpan.FromSeconds(20)))
-                ?? TryCall(() => Services.AmllLyrics.EnsureAsync(song.NeteaseId, null, TimeSpan.FromSeconds(10)))
+                ?? TryCall(() => Services.AmllLyrics.EnsureAsync(song.NeteaseId, song.DisplayTitle,
+                    song.DisplayArtist, seconds, null, TimeSpan.FromSeconds(12)))
                 ?? TryCall(() => Services.LrclibLyric.EnsureAsync(song.NeteaseId, song.DisplayTitle,
                     song.DisplayArtist, seconds, null, TimeSpan.FromSeconds(14)));
             probe = loose == null ? "none" : $"loose+{loose.Lines.Count(l => l.HasWordTiming)}";
@@ -3361,7 +3485,7 @@ public static class Program
                 int wordLines = document.Lines.Count(l => l.HasWordTiming);
                 int words = document.Lines.Sum(l => l.Words.Count);
                 lines.Add($"  {name,-8} + lines={document.Lines.Count} wordLines={wordLines} " +
-                          $"words={words} ({elapsed}ms)");
+                          $"words={words} span={Services.LyricGate.Span(document) / 1000}s ({elapsed}ms)");
                 // --dump-text <prefix>：把这一级拿到的行文本写出去，用来对比两边的断句/字形差异。
                 if (Arg(args, "--dump-text") is not string dumpPrefix) return;
                 try
@@ -3376,7 +3500,8 @@ public static class Program
             }
 
             long mark = watch.ElapsedMilliseconds;
-            var doc = TryCall(() => Services.AmllLyrics.EnsureAsync(id, baseDoc, TimeSpan.FromSeconds(10)));
+            var doc = TryCall(() => Services.AmllLyrics.EnsureAsync(id, title, artist, seconds, baseDoc,
+                TimeSpan.FromSeconds(12)));
             Report("amll", doc, watch.ElapsedMilliseconds - mark);
             if (doc != null) continue;
 
@@ -3397,7 +3522,201 @@ public static class Program
                 TimeSpan.FromSeconds(14)));
             Report("lrclib", doc, watch.ElapsedMilliseconds - mark);
         }
-        File.WriteAllLines(Arg(args, "--report") ?? "wordlevel-test.txt", lines);
+        foreach (var line in lines) Console.WriteLine(line);
+        try { File.WriteAllLines(Arg(args, "--report") ?? "wordlevel-test.txt", lines); }
+        catch (Exception e) { Console.WriteLine("report write failed: " + e.Message); }
+    }
+
+    /// <summary>
+    /// QA: 量「音频证据」到底有没有分辨力。对每个本地音频文件，拿它自己的侧车歌词当"正确答案"，
+    /// 再拿同一份歌词故意错位/错速当"错误答案"，比较 <see cref="Services.AudioEvidence.Score"/>
+    /// 给出的分。两个分数拉得越开，这条判据越可靠。
+    /// 用法：--audio-lyric-test "文件1" "文件2" …
+    /// </summary>
+    private static void RunAudioLyricTest(string[] args)
+    {
+        var lines = new List<string>();
+        lines.Add("file\tlines\twordLines\tspanSec\trealHit\trealOff\trealScore\t" +
+                  "shift30Hit\tshift30Score\tslow90Hit\tslow90Score");
+        foreach (var path in args.SkipWhile(a => a != "--audio-lyric-test").Skip(1)
+                     .TakeWhile(a => !a.StartsWith("--")))
+        {
+            if (!File.Exists(path))
+            {
+                lines.Add($"{Path.GetFileName(path)}\tmissing");
+                continue;
+            }
+            try
+            {
+                var doc = Services.LrcParser.LoadFor(path);
+                if (doc == null)
+                {
+                    lines.Add($"{Path.GetFileName(path)}\tno-lyrics");
+                    continue;
+                }
+                var pcm = Services.AudioDecode.LoadMono16k(path);
+                if (pcm.Length == 0)
+                {
+                    lines.Add($"{Path.GetFileName(path)}\tdecode-failed");
+                    continue;
+                }
+                var onsets = Services.AudioEvidence.Onsets(pcm, Services.AudioDecode.TargetRate);
+                var energy = Services.AudioEvidence.Envelopes(pcm, Services.AudioDecode.TargetRate).Energy;
+                if (onsets.Length == 0)
+                {
+                    lines.Add($"{Path.GetFileName(path)}\tno-onsets");
+                    continue;
+                }
+                var real = Services.AudioEvidence.Score(doc, onsets);
+                var shifted = Services.AudioEvidence.Score(Transform(doc, 30000, 1.0), onsets);
+                var slowed = Services.AudioEvidence.Score(Transform(doc, 0, 0.90), onsets);
+                var contrastReal = Services.AudioEvidence.LineContrast(doc, energy);
+                var contrastShift = Services.AudioEvidence.LineContrast(Transform(doc, 30000, 1.0), energy);
+                var contrastSlow = Services.AudioEvidence.LineContrast(Transform(doc, 0, 0.90), energy);
+                Console.WriteLine($"{Path.GetFileName(path)}  contrast real={contrastReal.Median:0.000}/" +
+                                  $"{contrastReal.Positive:0.00}  shift={contrastShift.Median:0.000}/" +
+                                  $"{contrastShift.Positive:0.00}  slow={contrastSlow.Median:0.000}/" +
+                                  $"{contrastSlow.Positive:0.00}");
+                int wordLines = doc.Lines.Count(l => l.HasWordTiming);
+                lines.Add($"{Path.GetFileName(path)}\t{doc.Lines.Count}\t{wordLines}\t" +
+                          $"{Services.LyricGate.Span(doc) / 1000}\t" +
+                          $"{real.Hit:0.000}\t{real.OffsetMs}\t{real.Score:0.000}\t" +
+                          $"{shifted.Hit:0.000}\t{shifted.Score:0.000}\t" +
+                          $"{slowed.Hit:0.000}\t{slowed.Score:0.000}\t" +
+                          $"{contrastReal.Median:0.000}\t{contrastReal.Positive:0.00}\t" +
+                          $"{contrastShift.Median:0.000}\t{contrastSlow.Median:0.000}");
+                Console.WriteLine(lines[^1]);
+            }
+            catch (Exception e)
+            {
+                lines.Add($"{Path.GetFileName(path)}\tfailed {e.GetType().Name}");
+            }
+        }
+        Console.WriteLine(string.Join("\n", lines));
+        try { File.WriteAllLines(Arg(args, "--report") ?? "audio-lyric-test.txt", lines); } catch { }
+    }
+
+    /// <summary>QA 用：把一份歌词按 <paramref name="deltaMs"/> 平移、按 <paramref name="scale"/> 伸缩。</summary>
+    private static Models.LyricDocument Transform(Models.LyricDocument source, long deltaMs, double scale)
+    {
+        long Map(long ms) => Math.Max(0, deltaMs + (long)Math.Round(ms * scale));
+        var copy = new Models.LyricDocument { Title = source.Title, Artist = source.Artist };
+        foreach (var line in source.Lines)
+        {
+            var clone = new Models.LyricLine
+            {
+                StartMs = Map(line.StartMs),
+                EndMs = Map(line.EndMs),
+                Text = line.Text,
+                Translation = line.Translation,
+                Romanization = line.Romanization,
+                WordsEstimated = line.WordsEstimated,
+            };
+            foreach (var word in line.Words)
+                clone.Words.Add(new Models.LyricWord
+                {
+                    Text = word.Text,
+                    StartMs = Map(word.StartMs),
+                    EndMs = Map(word.EndMs),
+                    StartOffset = word.StartOffset,
+                    EndOffset = word.EndOffset,
+                });
+            copy.Lines.Add(clone);
+        }
+        return copy;
+    }
+
+    /// <summary>
+    /// 大批量逐字歌词体检：按关键词网罗上千首歌（覆盖热度高到热度低、影视、游戏、动画、各语种、
+    /// 各种曲风），跑**真实播放时那条选源管线**，然后把每首歌的结果打成一张表，按风险排序。
+    ///
+    /// 为什么要"批量"而不是"抽样几首"：逐字歌词的正确率不是均匀分布的问题，它高度依赖歌的冷热、
+    /// 语种、以及各家库里有没有这份歌词。只测十首热门歌会得到"全对"的错觉。
+    ///
+    /// 去重规则按你的要求来：同一首歌的 Live / 现场 / 翻唱 / 伴奏 / 纯音乐 一律不要，只留原曲。
+    /// 判定"对得上"用的是可量化的指标（见 <see cref="ScoreBulkRow"/>）：真逐字行数、逐字粒度、
+    /// 结构异常、跨度与时长差、以及**两个独立来源是否互相印证**。
+    /// </summary>
+    private static void RunBulkAudit(string[] args, AppSettings settings)
+    {
+        Services.NeteaseApi.Cookie = settings.NeteaseCookie;
+        Services.NeteaseApi.Quality = settings.NeteaseQuality;
+
+        int target = int.TryParse(Arg(args, "--target"), out var t) ? t : 1000;
+        int jobs = int.TryParse(Arg(args, "--jobs"), out var j) ? Math.Clamp(j, 1, 12) : 5;
+        string output = Arg(args, "--out") ?? "bulk-audit.csv";
+
+        var queries = args.SkipWhile(a => a != "--bulk-audit").Skip(1).TakeWhile(a => !a.StartsWith("--"))
+            .ToList();
+        if (queries.Count == 0) queries = BulkQueries();
+
+        List<Services.BulkSong> corpus;
+        if (Arg(args, "--from-csv") is string previous)
+        {
+            // 回归模式：拿上一轮的报告当语料，只重跑有问题的那部分，省一个数量级的时间。
+            corpus = Services.BulkAudit.ReadCorpus(previous, args.Contains("--only-bad"));
+            Console.WriteLine($"corpus from {previous}: {corpus.Count} songs");
+        }
+        else
+        {
+            Console.WriteLine($"harvest: queries={queries.Count} target={target}");
+            corpus = Services.BulkAudit.Harvest(queries, target, message => Console.WriteLine(message));
+            Console.WriteLine($"corpus: {corpus.Count} songs");
+        }
+
+        var rows = Services.BulkAudit.Run(corpus, jobs, settings, message => Console.WriteLine(message));
+        var csv = Services.BulkAudit.ToCsv(rows);
+        string written = output;
+        try
+        {
+            File.WriteAllLines(output, csv);
+        }
+        catch
+        {
+            // 沙箱/权限不允许写到目标位置时，退回数据目录 —— 报告本身比路径重要。
+            written = Path.Combine(Services.AppPaths.DataDir, "bulk-audit.csv");
+            File.WriteAllLines(written, csv);
+        }
+
+        foreach (var line in Services.BulkAudit.Summary(rows)) Console.WriteLine(line);
+        Console.WriteLine($"report: {written}");
+    }
+
+    /// <summary>大批量测试用的关键词集合：热度高的歌手、冷门的语种、影视/游戏/动画的 OST，加曲风词。</summary>
+    private static List<string> BulkQueries()
+    {
+        var list = new List<string>
+        {
+            // 华语（热度由高到低）
+            "周杰伦", "林俊杰", "邓紫棋", "陈奕迅", "薛之谦", "李荣浩", "毛不易", "华晨宇",
+            "张韶涵", "孙燕姿", "五月天", "苏打绿", "王菲", "张学友", "刘若英", "梁静茹",
+            "田馥甄", "蔡依林", "王力宏", "陶喆", "汪峰", "朴树", "赵雷", "李健",
+            "周深", "单依纯", "黄霄雲", "张碧晨", "许嵩", "汪苏泷", "en", "隔壁老樊",
+            // 粤语
+            "张国荣", "Beyond", "杨千嬅", "李克勤", "容祖儿", "谢安琪", "郑秀文", "陈慧娴",
+            // 日语
+            "YOASOBI", "米津玄師", "Ado", "あいみょん", "ヨルシカ", "Vaundy", "藤井風",
+            "LiSA", "Aimer", "花譜", "RADWIMPS", "宇多田ヒカル", "中島美嘉", "Official髭男dism",
+            "King Gnu", "秦基博", "ずっと真夜中でいいのに", "まふまふ", "スピッツ", "back number",
+            // 英语
+            "Taylor Swift", "Ed Sheeran", "Bruno Mars", "Billie Eilish", "The Weeknd",
+            "Coldplay", "Adele", "Justin Bieber", "Maroon 5", "Imagine Dragons",
+            "Post Malone", "Dua Lipa", "Ariana Grande", "Queen", "Michael Jackson",
+            // 韩语
+            "BTS", "BLACKPINK", "IU", "TWICE", "NewJeans", "IVE", "aespa", "EXO",
+            // 影视 / 游戏 / 动画
+            "电影主题曲", "电视剧 ost", "片尾曲", "影视原声", "插曲",
+            "原神", "崩坏星穹铁道", "明日方舟", "英雄联盟", "最终幻想", "尼尔 机械纪元",
+            "塞尔达传说", "黑神话悟空", "游戏原声",
+            "动画 op", "动画 ed", "番剧 主题歌", "JUMP 主题歌", "高达 主题曲",
+            // 年代 / 曲风
+            "邓丽君", "罗大佑", "李宗盛", "齐秦", "梅艳芳", "经典老歌",
+            "摇滚", "民谣", "说唱", "电子音乐", "爵士", "R&B", "古风", "国风", "二次元", "燃曲",
+            // 其他语种
+            "法语香颂", "西班牙语歌", "俄语歌", "泰语歌", "越南语歌", "德语歌", "意大利语歌",
+            "葡萄牙语歌", "印尼语歌", "土耳其语歌",
+        };
+        return list;
     }
 
     private static Models.LyricDocument? TryCall(Func<Task<Models.LyricDocument?>> call)
@@ -6428,6 +6747,15 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
         Directory.CreateDirectory(dir);
         var folder = Arg(args, "--folder");
 
+        // QA: 截图时直接压上新加的排版开关，这样"翻转 / 左右对调"两件事能被眼睛验收。
+        // 三个都按参数**全量决定**（不继承上次保存的值），否则上一轮存进 settings.json 的开关
+        // 会让这一轮的 A/B 两张图完全一样。
+        settings.LyricMirror = args.Contains("--mirror");
+        settings.PlayerMirrorLayout = args.Contains("--mirror-layout");
+        settings.PlayerPerspective = args.Contains("--persp");
+        Console.WriteLine($"shot flags: mirror={settings.LyricMirror} layout={settings.PlayerMirrorLayout} " +
+                          $"persp={settings.PlayerPerspective}");
+
         var controller = new PlayerController(settings);
         var main = new MainWindow(controller);
         if (double.TryParse(Arg(args, "--winwidth"), out var winWidth) && winWidth >= 900)
@@ -6436,6 +6764,66 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
         app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
         if (folder != null)
             RunBlocking(app, controller.ShowLocalAsync(folder));
+
+        // QA: 造一首"正在播"的歌，好让播放页有字幕可画（纯截图用，不碰音频）。
+        if (args.Contains("--fake-lyrics") && controller.Songs.Count > 0)
+        {
+            var pick = controller.Songs.FirstOrDefault(s => File.Exists(Path.ChangeExtension(s.Path, ".lrc")))
+                       ?? controller.Songs[0];
+            try
+            {
+                var fakeDoc = Services.LrcParser.LoadFor(pick.Path);
+                var fake = new Models.Song
+                {
+                    Source = Models.SongSource.Local,
+                    Path = pick.Path,
+                    Title = pick.Title,
+                    Artist = pick.Artist,
+                    Album = pick.Album,
+                    Duration = pick.Duration,
+                };
+                controller.DebugSetCurrent(fake);
+                controller.DebugSetLyrics(fakeDoc);
+                Console.WriteLine($"fake: '{fake.DisplayTitle}' lines={fakeDoc?.Lines.Count ?? 0}");
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine("fake failed: " + e.Message);
+            }
+        }
+
+        if (args.Contains("--flip-desktop"))
+        {
+            // 真正走一遍桌面歌词的翻转路径：改共享 settings → MainWindow.ApplySettings，
+            // 也就是「桌面歌词设置」窗口拨开关时发生的事。抓出场/入场两帧 + 状态。
+            string d2 = Arg(args, "--flip-desktop") ?? ".";
+            Directory.CreateDirectory(d2);
+            var fdNotes = new List<string>();
+            var (fdDoc, fdSong) = QaContent();
+            controller.LoadDemo(fdDoc, fdSong);
+            settings.Enabled = true;
+            main.DebugApplySettings();
+            for (int i = 0; i < 12; i++) Pump(app, 50);
+            var desk = main.DebugDesktop;
+            fdNotes.Add($"desk={(desk != null)} vis={desk?.Visibility}");
+            if (desk != null)
+            {
+                desk.SetDemoPosition(17500);
+                PumpFrames(300);
+                desk.RenderPreview(Path.Combine(d2, "desk-before.png"));
+                fdNotes.Add("before: " + desk.DebugSpinState + " | " + desk.DebugStackState);
+                settings.LyricMirror = !settings.LyricMirror;
+                main.DebugApplySettings();
+                PumpFrames(120);
+                desk.RenderPreview(Path.Combine(d2, "desk-exit.png"));
+                fdNotes.Add("exit: " + desk.DebugSpinState);
+                PumpFrames(650);
+                desk.RenderPreview(Path.Combine(d2, "desk-in.png"));
+                fdNotes.Add("in: " + desk.DebugSpinState);
+            }
+            File.WriteAllLines(Path.Combine(d2, "flip-desktop.txt"), fdNotes);
+            return;
+        }
 
         // QA: open the online search view with a keyword, then report what came back.
         var onlineKeyword = Arg(args, "--online");
@@ -6988,6 +7376,30 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
         }
 
         // In-window now-playing page: narrow → wide → back to the library, all in the same window.
+        if (args.Contains("--backdrop-parity"))
+        {
+            // QA: 曲库页和播放页的背景取景必须完全一致。同一个窗口、同一张封面各拍一张，
+            // 再把两边的「源尺寸 / 元素尺寸 / 铺法」打出来对账。
+            string outDir = Arg(args, "--backdrop-parity") ?? "backdrop-parity";
+            Directory.CreateDirectory(outDir);
+            main.Width = 1240;
+            main.Height = 800;
+            main.DebugUseCoverBackdrop();
+            for (int i = 0; i < 16; i++) Pump(app, 60);
+            var parity = new List<string>
+            {
+                $"song={(controller.Current?.DisplayTitle ?? "(none)")}",
+                "library: " + main.DebugSaveThemeImage(Path.Combine(outDir, "library-image.png")),
+            };
+            Save(main, Path.Combine(outDir, "library.png"));
+            main.DebugOpenPlayerPage();
+            for (int i = 0; i < 24; i++) Pump(app, 60);
+            parity.Add("player : " + (main.PlayerView?.DebugBackdropGeometry() ?? "null"));
+            Save(main, Path.Combine(outDir, "player.png"));
+            main.DebugClosePlayerPage();
+            for (int i = 0; i < 8; i++) Pump(app, 60);
+            File.WriteAllLines(Path.Combine(outDir, "parity.txt"), parity);
+        }
         if (args.Contains("--playerpage"))
         {
             var pageLines = new List<string>();
@@ -7004,6 +7416,36 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             for (int i = 0; i < 12; i++) Pump(app, 40);
             Save(main, Path.Combine(dir, "page-wide.png"));
             pageLines.Add($"wide: {main.DebugPlayerPageState()}");
+            // 翻转过场：出画中段（110 ms）、入画中段（400 ms、450 ms）各抓一帧，
+            // 再跑一次真过场采样时间线（0.2 + 0.1 + 0.2 s）。
+            main.DebugSetFlipAngle(150);
+            Pump(app, 30);
+            Save(main, Path.Combine(dir, "page-flip-out.png"));
+            pageLines.Add("flip freeze 150ms: " + main.DebugFlipAngle);
+            main.DebugSetFlipAngle(700);
+            Pump(app, 30);
+            Save(main, Path.Combine(dir, "page-flip-in.png"));
+            pageLines.Add("flip freeze 700ms: " + main.DebugFlipAngle);
+            main.DebugSetFlipAngle(0);
+            // 真流程：拨开关（改设置 → 播过场 → 应用设置），沿时间线抓帧。
+            // 出场帧是快照（旧透视），入场帧必须是**活**的新透视 —— 抓下来量它和落位帧的横向范围。
+            Save(main, Path.Combine(dir, "page-flip-before.png"));
+            pageLines.Add("flip start: " + main.DebugToggleMirror());
+            PumpFrames(120);
+            Save(main, Path.Combine(dir, "page-flip-exit.png"));
+            pageLines.Add($"flip t≈120: {main.DebugFlipAngle}");
+            PumpFrames(300);
+            Save(main, Path.Combine(dir, "page-flip-gap.png"));
+            pageLines.Add($"flip t≈420: {main.DebugFlipAngle}");
+            PumpFrames(160);
+            Save(main, Path.Combine(dir, "page-flip-enter.png"));
+            pageLines.Add($"flip t≈580: {main.DebugFlipAngle}");
+            PumpFrames(200);
+            Save(main, Path.Combine(dir, "page-flip-late.png"));
+            pageLines.Add($"flip t≈780: {main.DebugFlipAngle}");
+            PumpFrames(400);
+            Save(main, Path.Combine(dir, "page-flip-after.png"));
+            pageLines.Add($"flip t≈1180: {main.DebugFlipAngle}");
             // 字幕在频谱之上关掉 → 柱子盖到歌词上
             pageLines.Add($"lyrics above on: {main.PlayerView?.DebugSetLyricsAbove(true)}");
             for (int i = 0; i < 6; i++) Pump(app, 40);

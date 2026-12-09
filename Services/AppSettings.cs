@@ -44,6 +44,8 @@ public sealed class AppSettings
     public double BackdropFadeH { get; set; } = 8;          // % of width, max 1/7
     public double BackdropFadeV { get; set; } = 8;          // % of height, max 1/5
     public bool Perspective { get; set; } = false;  // 3D tilted lyric plane
+    /// <summary>透视方向反转：默认近端在右（由右往左收），开启后近端在左（由左向右收）。</summary>
+    public bool LyricMirror { get; set; }
     public double TiltAngle { get; set; } = -45;    // rotation around Y in degrees
     public double VanishingOffset { get; set; } = 2.0; // 交点距离，单位=列宽
     public int VisibleLines { get; set; } = 9;      // total cues on screen (odd)
@@ -84,6 +86,8 @@ public sealed class AppSettings
     public string KeyPrevious { get; set; } = DefaultKeyPrevious;
     /// <summary>背景色「实色 ↔ 全透明」切换。默认空 = 不绑定，由用户自己在快捷键页设置。</summary>
     public string KeyTransparentBg { get; set; } = "";
+    /// <summary>清除界面（只留背景 / 频谱 / 字幕）。默认空 = 不绑定；功能本身默认关闭，不记跨启动状态。</summary>
+    public string KeyCleanUi { get; set; } = "";
 
     // ---- 界面外观（整个窗口共用） ----
     public string ThemeAccent { get; set; } = Palette.DefaultAccent;   // 主色
@@ -110,6 +114,11 @@ public sealed class AppSettings
     public bool PlayerGlow { get; set; } = true;          // 辉光
     /// <summary>3D 倾斜歌词（播放器页自己的一套，和桌面歌词的 Perspective 无关）</summary>
     public bool PlayerPerspective { get; set; }
+    /// <summary>
+    /// 播放页左右对调：歌词列挪到左边、封面/歌名/控制那条挪到右边，透视同时反向。
+    /// 和 <see cref="LyricMirror"/> 分开是因为它俩管的事不同 —— 一个只翻透视方向，一个连版式一起对调。
+    /// </summary>
+    public bool PlayerMirrorLayout { get; set; }
     public double PlayerTiltAngle { get; set; } = -45;     // 绕 Y 轴角度
     public double PlayerVanishingOffset { get; set; } = 1.3; // 交点距离，单位=列宽
     public double PlayerGlowStrength { get; set; } = 0.7; // 辉光强度 0..2
@@ -249,6 +258,7 @@ public sealed class AppSettings
         BackdropFadeH = Math.Clamp(BackdropFadeH, 0, MaxFadeHPercent),
         BackdropFadeV = Math.Clamp(BackdropFadeV, 0, MaxFadeVPercent),
         Perspective = Perspective,
+        LyricMirror = LyricMirror,
         TiltAngle = Math.Clamp(TiltAngle, -88, 0),
         VanishingOffset = Math.Clamp(VanishingOffset, 0.25, 6.0),
         VisibleLines = Math.Clamp(VisibleLines, 3, 15),
@@ -280,6 +290,7 @@ public sealed class AppSettings
         KeyPrevious = HotkeyText.NormalizeOrDefault(KeyPrevious, DefaultKeyPrevious, allowEmpty: true),
         // Empty is legal here: this one has no default chord on purpose.
         KeyTransparentBg = HotkeyText.NormalizeOrDefault(KeyTransparentBg, ""),
+        KeyCleanUi = HotkeyText.NormalizeOrDefault(KeyCleanUi ?? "", ""),
         ThemeAccent = Palette.Normalize(ThemeAccent, Palette.DefaultAccent),
         ThemeSurface = Palette.Normalize(ThemeSurface, Palette.DefaultSurface),
         ThemeOpacity = Math.Clamp(ThemeOpacity, 0, 100),
@@ -301,6 +312,7 @@ public sealed class AppSettings
         PlayerTranslation = PlayerTranslation,
         PlayerGlow = PlayerGlow,
         PlayerPerspective = PlayerPerspective,
+        PlayerMirrorLayout = PlayerMirrorLayout,
         PlayerTiltAngle = Math.Clamp(PlayerTiltAngle, -88, 0),
         PlayerVanishingOffset = Math.Clamp(PlayerVanishingOffset, 0.25, 6.0),
         PlayerGlowStrength = Math.Clamp(PlayerGlowStrength, 0, 2),

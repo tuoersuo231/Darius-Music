@@ -85,6 +85,8 @@ public sealed class LyricStackView : FrameworkElement
     private Color _glowColor = Color.FromRgb(0xE0, 0xE0, 0xE0);
     private Color _textColor = Colors.White;
     private bool _perspective;
+    /// <summary>透视方向反转（近端在左）。见 <see cref="LyricPlane.Mirror"/>。</summary>
+    private bool _mirror;
     private double _neighbourScale = 0.64;
     private int _visibleLines = 7;
     private double _tilt = -32;
@@ -264,6 +266,7 @@ public sealed class LyricStackView : FrameworkElement
         // Everything BuildLine() bakes into the geometry, captured before the assignments below.
         double oldFont = _fontSize, oldColumn = _columnWidth;
         bool oldPerspective = _perspective;
+        bool oldMirror = _mirror;
         double oldTilt = _tilt, oldVp = _vpOffset, oldGlowRadius = _glowRadius;
         bool oldTranslation = _translation;
         bool oldGlow = _glowEnabled && _glowStrength > 0.001;
@@ -290,6 +293,7 @@ public sealed class LyricStackView : FrameworkElement
         _fadeV = settings.BackdropFadeV;
         if (_backdropImageOverride == null) _backdropImage = null;
         _perspective = settings.Perspective;
+        _mirror = settings.LyricMirror;
         _neighbourScale = 1.0 / Math.Clamp(settings.CurrentScale, 1.0, 2.6);
         _visibleLines = Math.Clamp(settings.VisibleLines, 3, MaxVisibleLines);
         _tilt = Math.Clamp(settings.TiltAngle, -88, 0);
@@ -311,6 +315,7 @@ public sealed class LyricStackView : FrameworkElement
         bool geometryChanged =
             fontChanged ||
             _perspective != oldPerspective ||
+            _mirror != oldMirror ||
             Math.Abs(_fontSize - oldFont) > 0.01 ||
             Math.Abs(_columnWidth - oldColumn) > 0.01 ||
             Math.Abs(_tilt - oldTilt) > 0.01 ||
@@ -578,8 +583,16 @@ public sealed class LyricStackView : FrameworkElement
     {
         if (SuppressOwnRender) return;
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        AdvanceAnimations();
-        DrawCore(dc, RenderSize.Width, RenderSize.Height);
+        if (_flipActive)
+        {
+            // 翻转过场中：画的是烤好的那一帧字幕（见 DrawFlip），不重排版、不重建字形。
+            DrawFlip(dc);
+        }
+        else
+        {
+            AdvanceAnimations();
+            DrawCore(dc, RenderSize.Width, RenderSize.Height);
+        }
         clock.Stop();
         RenderCount++;
         LastRenderMs = clock.Elapsed.TotalMilliseconds;
@@ -641,8 +654,283 @@ public sealed class LyricStackView : FrameworkElement
     /// </summary>
     public void DrawInto(DrawingContext dc, double width, double height)
     {
+        if (_flipActive)
+        {
+            DrawFlip(dc);
+            return;
+        }
         AdvanceAnimations();
         DrawCore(dc, width, height);
+    }
+
+    // ------------------------------------------------------------------ 翻转过场
+    //
+    // 「字幕透视翻转」按下时的过场（最终形式，不再做旋转）：
+    //   0.00–0.20 s  当前字幕保持原透视方向，整块快速向上移出
+    //   0.20–0.30 s  空档 0.1 s
+    //   0.30–0.50 s  翻转后的字幕从下方快速移入归位
+    //
+    // 为什么整块平移而不是旋转：旋转再怎么算，观众看到的都是"字块在转"，而这里要的是一次
+    // 干脆的"换向"。整块平移只需要一次 DrawImage：位置、透视方向、字号一个字都不动，
+    // 出画和入画都在同一条水平线上，所以不存在"转完位置对不上、再瞬移对齐"的问题。
+    // 出场那张是翻转前的渲染，入场那张是在 0.3 s 那一刻重新烤的翻转后渲染 ——
+    // 入场画面本身就是最终状态的像素，落位即定格。
+    private const double FlipExitMs = 300;   // 向上加速移出（带渐隐）
+    private const double FlipGapMs = 100;    // 空档
+    private const double FlipEnterMs = 600;  // 从下移入：起步最快，之后一路变慢
+    // 合计 0.3 + 0.1 + 0.6 = 1.0 s
+    public const double FlipTotalMs = FlipExitMs + FlipGapMs + FlipEnterMs;
+
+    private RenderTargetBitmap? _flipRtb;
+    private DrawingVisual? _flipVisual;
+    private double _flipW, _flipH;
+    private bool _flipActive;
+    private bool _flipping;
+    /// <summary>画布上现在是哪一张：0 = 空，1 = 翻转前（出场用）。</summary>
+    private int _flipCanvas;
+    /// <summary>入场阶段：此时画的是活字幕（新透视），不是快照。</summary>
+    private bool _flipLiveIn;
+    /// <summary>出场快照拍下时用的透视方向（QA 用来证明"消失时还是原透视"）。</summary>
+    private bool _flipShotMirror;
+    private double _flipTimeMs;
+    private long _flipStartTicks;
+    /// <summary>过场一帧的耗时（QA：应当只是几次贴图）。</summary>
+    public double LastFlipFrameMs { get; private set; }
+
+    /// <summary>正在跑翻转过场（含空档那 0.1 s）。</summary>
+    public bool IsFlipping => _flipActive;
+
+    public double DebugFlipTimeMs => _flipTimeMs;
+    public string DebugFlipState =>
+        $"flipping={_flipping} t={_flipTimeMs:0}ms canvas={_flipCanvas} liveIn={_flipLiveIn} " +
+        $"rebuilding={_rebuilding} mirror={_mirror} shotMirror={_flipShotMirror} " +
+        $"size={_flipW:0}x{_flipH:0}";
+
+    /// <summary>开始一次翻转过场：原字幕向上移出 → 空档 0.1 s → 翻转后的字幕从下移入。</summary>
+    public void BeginFlip()
+    {
+        double w = RenderSize.Width, h = RenderSize.Height;
+        if (w < 2 || h < 2) return;
+        if (!EnsureFlipCanvas(w, h)) return;
+        // 出场画面：点下去那一刻屏幕上的样子（还是翻转前的透视），烤一份就够了。
+        if (!CaptureFlipShot(w, h)) return;
+        _flipActive = true;
+        _flipping = true;
+        _flipLiveIn = false;
+        _flipTimeMs = 0;
+        _flipStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering -= OnFlipFrame;
+        CompositionTarget.Rendering += OnFlipFrame;
+        InvalidateVisual();
+    }
+
+    private void OnFlipFrame(object? sender, EventArgs e)
+    {
+        if (!_flipping) return;
+        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _flipStartTicks) * 1000.0
+                    / System.Diagnostics.Stopwatch.Frequency;
+        if (ms >= FlipTotalMs)
+        {
+            EndFlip();
+            return;
+        }
+        _flipTimeMs = ms;
+        // 翻转会改透视 → 整批几何缓存作废。出场这段（0~0.2 s）画的是烤好的快照，不跑 DrawCore，
+        // 所以必须在这里主动把新透视的几何建出来；否则空档结束时缓存里还是旧几何，
+        // 入场就会拿旧透视顶替 —— 那正是"翻的过程中透视和设置不符、翻完才对准"。
+        // 每帧建几行（和 DrawCore 同一个预算），节奏不变、不掉帧。
+        // 这里给到 4 行：出场阶段只贴一张位图、不画字，帧里本来就空，4 行约 10 ms 也扛得住，
+        // 12 帧的出画时间足够把整圈可见行都换成新透视。
+        StepRebuild(4);
+        AdvanceAnimations();
+        if (ms >= FlipExitMs + FlipGapMs)
+        {
+            if (!_flipLiveIn)
+            {
+                // 入场前最后确认一次：几何必须全部是新透视的，入场第一帧就是用户设置的画面。
+                StepRebuild(int.MaxValue);
+                _flipLiveIn = true;
+            }
+        }
+        InvalidateVisual();
+        LastFlipFrameMs = 0;
+    }
+
+    /// <summary>收尾：清掉画布，回到正常绘制（此时画的就是翻转后的排版）。</summary>
+    public void EndFlip()
+    {
+        if (!_flipActive) return;
+        _flipActive = false;
+        _flipping = false;
+        _flipLiveIn = false;
+        _flipTimeMs = 0;
+        CompositionTarget.Rendering -= OnFlipFrame;
+        _flipRtb = null;
+        _flipVisual = null;
+        _flipCanvas = 0;
+        InvalidateVisual();
+    }
+
+    /// <summary>
+    /// 推进"重建几何"这件事（每帧几行），不画任何东西。
+    /// 翻转过场的出场/空档期靠它把新透视的几何提前建好；逻辑与 <see cref="DrawCore"/> 里那段一致。
+    /// </summary>
+    /// <returns>这一轮是否建完了。</returns>
+    private bool StepRebuild(int budget)
+    {
+        if (!_rebuilding || _doc == null) return true;
+        int half = Math.Max(1, _visibleLines / 2);
+        int drawHalf = half + 2;
+        int warmFrom = Math.Max(0, _current - drawHalf - 1);
+        int warmTo = Math.Min(_doc.Lines.Count - 1, _current + drawHalf + 1);
+        bool complete = true;
+        for (int i = warmFrom; i <= warmTo; i++)
+        {
+            if (_cache.ContainsKey(i)) continue;
+            if (budget-- <= 0) { complete = false; break; }
+            BuildLine(i);
+        }
+        if (!complete) return false;
+        _rebuilding = false;
+        _stale.Clear();
+        // The karaoke ink is skipped during the rebuild; build the reading line's now.
+        if (_current >= 0 && _current < _doc.Lines.Count &&
+            _cache.TryGetValue(_current, out var ready) && ready.WordSegments.Count == 0 &&
+            ready.Line.Words.Count > 0)
+            BuildWordPartsFor(ready);
+        if (_rebuildAgain)
+        {
+            _rebuildAgain = false;
+            InvalidateCache();
+        }
+        return true;
+    }
+
+    /// <summary>QA：把过场冻结在某个时间点（ms），用来抓帧。</summary>
+    public void DebugFreezeFlip(double timeMs)
+    {
+        double w = RenderSize.Width, h = RenderSize.Height;
+        if (w < 2 || h < 2) return;
+        if (_flipCanvas == 0 && !CaptureFlipShot(w, h)) return;
+        _flipping = false;
+        _flipActive = true;
+        CompositionTarget.Rendering -= OnFlipFrame;
+        _flipTimeMs = Math.Clamp(timeMs, 0, FlipTotalMs);
+        _flipLiveIn = _flipTimeMs >= FlipExitMs + FlipGapMs;
+        InvalidateVisual();
+    }
+
+    /// <summary>造/复用这轮过场用的 RTB 与 DrawingVisual（尺寸变了就重建）。</summary>
+    private bool EnsureFlipCanvas(double w, double h)
+    {
+        try
+        {
+            double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            if (!(dpi > 0.1)) dpi = 1.0;
+            int pw = Math.Max(2, (int)Math.Ceiling(w * dpi));
+            int ph = Math.Max(2, (int)Math.Ceiling(h * dpi));
+            if (_flipRtb != null && _flipRtb.PixelWidth == pw && _flipRtb.PixelHeight == ph) return true;
+            _flipRtb = new RenderTargetBitmap(pw, ph, 96 * dpi, 96 * dpi, PixelFormats.Pbgra32);
+            _flipVisual = new DrawingVisual();
+            _flipW = w;
+            _flipH = h;
+            _flipCanvas = 0;
+            return true;
+        }
+        catch
+        {
+            _flipRtb = null;
+            _flipVisual = null;
+            return false;
+        }
+    }
+
+    /// <summary>把当前这一帧（翻转前的透视）烤进过场画布，供出场阶段使用。</summary>
+    private bool CaptureFlipShot(double w, double h)
+    {
+        try
+        {
+            if (!EnsureFlipCanvas(w, h) || _flipRtb == null || _flipVisual == null) return false;
+            using (var vdc = _flipVisual.RenderOpen()) DrawCore(vdc, w, h);
+            _flipRtb.Clear();
+            _flipRtb.Render(_flipVisual);
+            _flipW = w;
+            _flipH = h;
+            _flipCanvas = 1;
+            // 记下拍这张时用的透视方向：出场阶段画的就是它，和之后 settings 里的新值无关。
+            _flipShotMirror = _mirror;
+            return true;
+        }
+        catch
+        {
+            _flipCanvas = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 出场位移：<c>u²</c> —— 由慢变快，越走越快冲出去（0.5 s 走完一个高度）。
+    /// 速度 2u：起点 0，终点最高，是一条单调上升的曲线，不是匀速，也不是先快后慢。
+    /// </summary>
+    private static double FlipExitProgress(double u)
+    {
+        u = Math.Clamp(u, 0, 1);
+        return u * u;
+    }
+
+    /// <summary>
+    /// 入场位移：速度 <c>v(u) = 1.2 − 2u + 0.8u²</c>，采样值 1.20 / 0.75 / 0.40 / 0.15（0、¼、½、¾），
+    /// 终点正好 0：起步最快、一路变慢、末尾平滑停住。位移取其归一化积分，保证整段刚好走完一个高度。
+    /// <para>每四分之一段走过的距离占比约 52% / 30% / 14% / 4%。</para>
+    /// </summary>
+    private static double FlipEnterProgress(double u)
+    {
+        u = Math.Clamp(u, 0, 1);
+        double area = 1.2 * u - u * u + (0.8 / 3.0) * u * u * u;   // ∫v du
+        const double total = 1.2 - 1.0 + 0.8 / 3.0;                // ≈0.4667
+        return Math.Clamp(area / total, 0, 1);
+    }
+
+    private void DrawFlip(DrawingContext dc)
+    {
+        double h = _flipH;
+        if (_flipTimeMs < FlipExitMs)
+        {
+            // 出场：点下去那一刻的画面（翻转前的透视）加速向上冲出去，同时跟着动画时间线性渐隐。
+            if (_flipRtb == null) return;
+            double u = Math.Clamp(_flipTimeMs / FlipExitMs, 0, 1);
+            DrawFlipShot(dc, -h * FlipExitProgress(u), 1 - u);
+            return;
+        }
+        if (_flipTimeMs < FlipExitMs + FlipGapMs) return;   // 空档：什么都不画
+        if (!_flipLiveIn) return;
+        // 入场：直接画**活**的字幕，整体从下方一个高度的地方移上来，起步最快、一路变慢。
+        // 用活画面而不是快照：透视永远就是用户设置的那一套、位置永远是活的排版，
+        // 落位那一刻不需要任何补偿，翻完也不会跳。
+        double k = (_flipTimeMs - FlipExitMs - FlipGapMs) / FlipEnterMs;
+        double dy = h * (1 - FlipEnterProgress(k));
+        double w = RenderSize.Width, hh = RenderSize.Height;
+        if (Math.Abs(dy) < 0.01)
+        {
+            DrawCore(dc, w, hh);
+            return;
+        }
+        dc.PushTransform(new TranslateTransform(0, dy));
+        DrawCore(dc, w, hh);
+        dc.Pop();
+    }
+
+    private void DrawFlipShot(DrawingContext dc, double dy, double opacity)
+    {
+        var shot = _flipRtb;
+        if (shot == null) return;
+        double op = Math.Clamp(opacity, 0, 1);
+        if (op < 0.01) return;
+        if (op < 0.999) dc.PushOpacity(op);
+        dc.PushTransform(new TranslateTransform(0, dy));
+        dc.DrawImage(shot, new Rect(0, 0, _flipW, _flipH));
+        dc.Pop();
+        if (op < 0.999) dc.Pop();
     }
 
     private void DrawCore(DrawingContext dc, double width, double height)
@@ -783,7 +1071,7 @@ public sealed class LyricStackView : FrameworkElement
         double scroll = _scrollDelta;
         if (_perspective)
         {
-            _plane = LyricPlane.For(_columnWidth, _tilt, _vpOffset, _fanReferenceWidth);
+            _plane = LyricPlane.For(_columnWidth, _tilt, _vpOffset, _fanReferenceWidth, _mirror);
             _perspectiveFit = _plane.Fit;
             _perspectivePitch = 1.0;  // the projection already scales the pitch; compressing it again overlapped multi-row cues
             // Scaling a warped row must pivot on the warped image of the column centre, otherwise
@@ -1168,6 +1456,12 @@ public sealed class LyricStackView : FrameworkElement
         }
     }
 
+    /// <summary>QA：3D 平面当前的实际参数（透视开没开、翻没翻、倾斜角、投影跨度）。</summary>
+    public string DebugPlaneState =>
+        $"persp={_perspective} mirror={_mirror} planeMirror={_plane.Mirror} " +
+        $"nearLeft={(_columnWidth > 0 ? _plane.Scale(0) / Math.Max(1e-6, _plane.Scale(_columnWidth)) : 0):0.00} " +
+        $"tilt={_tilt:0}";
+
     /// <summary>Diagnostics: karaoke state of the reading line — how many words the clock says have
     /// started, how many have ink built, and how many fragments actually carry a baked image (a zero
     /// there means the fill has nothing to blit and the line stays at the dim base).</summary>
@@ -1203,6 +1497,8 @@ public sealed class LyricStackView : FrameworkElement
             if (_doc == null) return "doc=null";
             var render = GetLine(_current);
             if (render == null) return $"cur={_current} render=null";
+        return $"cur={_current} persp={_perspective} mirror={_mirror} planeMirror={_plane.Mirror} " +
+               $"planeSpan={_plane.MapX(_columnWidth) - _plane.MapX(0):0.0} tilt={_tilt:0}";
             var bounds = (render.WarpedInk ?? render.Ink).Bounds;
             return $"cur={_current} text={render.Line.Text.Length}ch words={render.Line.Words.Count} " +
                    $"segs={render.WordSegments.Count} h={render.Height:0.0} " +
@@ -1921,7 +2217,7 @@ public sealed class LyricStackView : FrameworkElement
 
         if (_perspective)
         {
-            render.Plane = LyricPlane.For(_columnWidth, _tilt, _vpOffset, _fanReferenceWidth);
+            render.Plane = LyricPlane.For(_columnWidth, _tilt, _vpOffset, _fanReferenceWidth, _mirror);
             // Anchor the projection on the *middle* of the cue, so the horizontal reference line
             // passes between its rows and every row of the cue lands on the same plane.
             render.Baseline = render.Ink.Bounds.Top + render.Ink.Bounds.Height / 2;

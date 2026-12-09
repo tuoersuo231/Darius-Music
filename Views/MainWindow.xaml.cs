@@ -28,11 +28,17 @@ public partial class MainWindow : Window
     /// <summary>Last online keyword, kept while the box is cleared for local filtering.</summary>
     private string _savedOnlineKeyword = "";
 
+    /// <summary>上次看到的「字幕透视翻转」，只在它变化时触发桌面歌词的翻转动画。</summary>
+    private bool _lastLyricMirror;
+
     public MainWindow(PlayerController player)
     {
         InitializeComponent();
         _player = player;
         _settings = player.Settings;
+        // 「字幕透视翻转」被改时，桌面歌词也要放同一个 3D 翻转动画；这个值记住上一次，
+        // 用来把"用户真的拨了开关"和其他任何走 ApplySettings 的改动区分开。
+        _lastLyricMirror = _settings.LyricMirror;
 
         // A throwaway/QA instance reads its data from a custom folder; say so in the title bar so it
         // is never mistaken for the real one (two identical windows side by side is how wrong
@@ -317,6 +323,7 @@ public partial class MainWindow : Window
             [HotkeyAction.Next] = _settings.KeyNext,
             [HotkeyAction.Previous] = _settings.KeyPrevious,
             [HotkeyAction.TransparentBg] = _settings.KeyTransparentBg,
+            [HotkeyAction.CleanUi] = _settings.KeyCleanUi,
         };
         _hotkeys.Apply(map);
         return _hotkeys.Failed.ToList();
@@ -380,6 +387,9 @@ public partial class MainWindow : Window
                     else ShowHotkeyToast(wasClear ? "背景：实色" : "背景：全透明");
                     break;
                 }
+                case HotkeyAction.CleanUi:
+                    ToggleCleanUi();
+                    break;
             }
         }
         catch (Exception ex)
@@ -530,6 +540,9 @@ public partial class MainWindow : Window
             buttons.Children.Add(WindowButton("✕", Close));
             Panel.SetZIndex(buttons, 200);
             root.Children.Add(buttons);
+            _glassButtons = buttons;
+            // 已经处于「清除界面」时，新加进来的窗口按钮也要跟着藏起来。
+            ApplyCleanUiVisibility();
         }
     }
 
@@ -891,7 +904,7 @@ public partial class MainWindow : Window
         txtUndo.Text = text;
         // Opacity is set outright rather than animated: a stalled render clock would otherwise
         // leave the bar invisible even though it is on screen.
-        undoBar.BeginAnimation(OpacityProperty, null);
+        undoBar.BeginAnimation(UIElement.OpacityProperty, null);
         undoBar.Opacity = 1;
         undoBar.Visibility = Visibility.Visible;
         _undoTimer?.Stop();
@@ -908,7 +921,7 @@ public partial class MainWindow : Window
     {
         _pendingRemoval = null;
         var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(200)) { FillBehavior = FillBehavior.Stop };
-        undoBar.BeginAnimation(OpacityProperty, fade);
+        undoBar.BeginAnimation(UIElement.OpacityProperty, fade);
         // A timer, not the animation's Completed event, guarantees the collapse: the animation
         // clock only advances while frames are actually being rendered.
         _hideTimer?.Stop();
@@ -916,7 +929,7 @@ public partial class MainWindow : Window
         _hideTimer.Tick += (_, _) =>
         {
             _hideTimer?.Stop();
-            undoBar.BeginAnimation(OpacityProperty, null);
+            undoBar.BeginAnimation(UIElement.OpacityProperty, null);
             undoBar.Opacity = 0;
             undoBar.Visibility = Visibility.Collapsed;
         };
@@ -1358,7 +1371,7 @@ public partial class MainWindow : Window
         _ghost.RenderTransform = liftScale;
         var liftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
         var liftDuration = new Duration(TimeSpan.FromMilliseconds(150));
-        _ghost.BeginAnimation(OpacityProperty, new DoubleAnimation(0.98, liftDuration) { EasingFunction = liftEase, From = 0.55 });
+        _ghost.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.98, liftDuration) { EasingFunction = liftEase, From = 0.55 });
         liftScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.012, liftDuration) { EasingFunction = liftEase });
         liftScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.012, liftDuration) { EasingFunction = liftEase });
 
@@ -2421,6 +2434,57 @@ public partial class MainWindow : Window
         catch { }
     }
 
+    // ---------- 清除界面（只留背景色 / 背景图 / 频谱 / 字幕） ----------
+    /// <summary>侧栏、列表、播放条，以及播放页的封面与控键全部收起来，剩下的就是背景装饰和字幕。
+    /// 默认关闭，而且不跨启动记忆 —— 否则下次打开会是一片"空白"窗口，用户找不到恢复入口。</summary>
+    private bool _cleanUi;
+    /// <summary>玻璃模式（背景色=全透明）下自绘的最小化 / 关闭按钮，清理界面时一起收起来。</summary>
+    private StackPanel? _glassButtons;
+
+    internal bool CleanUiActive => _cleanUi;
+
+    private void ToggleCleanUi()
+    {
+        if (_cleanUi)
+        {
+            SetCleanUi(false);
+            ShowHotkeyToast("界面已恢复");
+        }
+        else
+        {
+            SetCleanUi(true);
+            string hint = _settings.KeyCleanUi is { Length: > 0 } key ? $"，再按 {key} 或 Esc 恢复" : "，按 Esc 恢复";
+            ShowHotkeyToast("已清除界面" + hint);
+        }
+    }
+
+    private void SetCleanUi(bool on)
+    {
+        _cleanUi = on;
+        ApplyCleanUiVisibility();
+        // 播放页：只留背景层 + 字幕。
+        _nowPlayingView?.SetChromeVisible(!on);
+    }
+
+    /// <summary>按当前状态把"该显示什么"重新摆一遍。转场结束、窗口尺寸重建后都要再叫一次。</summary>
+    private void ApplyCleanUiVisibility()
+    {
+        if (_cleanUi)
+        {
+            sidebarLayer.Visibility = Visibility.Collapsed;
+            libraryLayer.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            // 播放页开着时，下面这两层本来就该是收起的（转场结束时会收起它们）。
+            bool page = playerPage.Visibility == Visibility.Visible;
+            sidebarLayer.Visibility = page ? Visibility.Collapsed : Visibility.Visible;
+            libraryLayer.Visibility = page ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (_glassButtons != null)
+            _glassButtons.Visibility = _cleanUi ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     /// <summary>Shows the now-playing page on top of the library inside the same window. The page's
     /// layouts need a much smaller window than the library does, so the window minimum is relaxed
     /// while it is open (that is how you reach the portrait form by dragging).</summary>
@@ -2433,16 +2497,33 @@ public partial class MainWindow : Window
                 _nowPlayingView = new NowPlayingView(_player, _settings);
                 _nowPlayingView.BackRequested += CloseNowPlaying;
                 _nowPlayingView.DesktopLyricsToggled += ReloadDesktopLyricsState;
+                _nowPlayingView.BackdropBaked += OnPlayerBackdropBaked;
+                // 页面上的开关也会改全局设置（比如「字幕透视翻转」）：走一遍 ApplySettings，
+                // 桌面歌词才会跟着换透视并播过场。以前这条路径断了，只有从设置窗口拨才同步。
+                _nowPlayingView.SettingsChanged += () => ApplySettings(_settings);
                 playerPage.Children.Add(_nowPlayingView);
+            }
+            if (playerPage.Visibility == Visibility.Visible && !_pageClosing)
+            {
+                // 已经在播放页（连点两下播放条）：只刷新一下设置，不要把转场重放一遍。
+                _nowPlayingView.RefreshFromSettings();
+                return;
             }
             _pageClosing = false;
             MinWidth = 380;
             MinHeight = 460;
-            // The page is opaque; collapsing the library keeps its list/player-bar out of every
-            // resize layout pass, which is most of the cost while dragging the window edge.
-            sidebarLayer.Visibility = Visibility.Collapsed;
-            libraryLayer.Visibility = Visibility.Collapsed;
+            // 曲库这层先留着：它要在 200ms 里淡出，壁纸层不动（那就是两页之间那段连续背景）。
+            // 清除界面状态下它本来就该是收起的，这里不要把它拉出来。
+            sidebarLayer.Visibility = _cleanUi ? Visibility.Collapsed : Visibility.Visible;
+            libraryLayer.Visibility = _cleanUi ? Visibility.Collapsed : Visibility.Visible;
+            themeBackdrop.Visibility = Visibility.Visible;
             playerPage.Visibility = Visibility.Visible;
+            // 先摆成"全透明"，再跑布局、烘背景：这样即使中间有一帧被画出来，也不会先闪一下黑。
+            _nowPlayingView.PrepTransition(0, 0, 14);
+            // 先把布局跑出来再烘背景，否则第一帧的取景还是按封面比例算的。
+            _nowPlayingView.EnsureBackdropReady();
+            // 清除界面状态下，播放页只显示背景和字幕。
+            _nowPlayingView.SetChromeVisible(!_cleanUi);
             AnimatePageIn();
             _nowPlayingView.RefreshFromSettings();
         }
@@ -2452,72 +2533,204 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Rises into place instead of snapping in: opacity, 16 px of lift and a whisper of
-    /// scale, all on one curve so the window does not appear to jump.</summary>
+    /// <summary>转场代号：开/关/QA 直跳各加一，旧动画的回调看到代号变了就自己作废，
+    /// 免得"开了又马上关"时旧回调把新状态又改回去。</summary>
+    private int _pageAnimGen;
+
+    /// <summary>转场是否正在跑。跑到一半时不许收起下面那层主题壁纸 —— 播放页底板要从透明
+    /// 淡到不透明，壁纸一收就只剩黑。</summary>
+    private bool _pageAnimating;
+
+    /// <summary>打开转场，读起来是三拍：主界面 UI 退场 → 背景原地换过来 → 播放页的 UI 和字幕浮出来。
+    /// 背景层全程不位移、不重新取景，所以不会再有"背景弹一下"。</summary>
     private void AnimatePageIn()
     {
-        playerPage.BeginAnimation(OpacityProperty, null);
-        playerPage.Opacity = 0;
-        playerPage.RenderTransform = new TranslateTransform(0, 14);
-        // Wait one layout+render pass: animating a page that has never been painted is what made a
-        // bright frame flash in the top-left corner.
-        Dispatcher.BeginInvoke(new Action(() =>
+        int gen = ++_pageAnimGen;
+        _pageAnimating = true;
+        var view = _nowPlayingView!;
+        // 起点：页面在，但背景和 UI 都是透明的 —— 这时屏幕上其实还是曲库壁纸。
+        view.PrepTransition(0, 0, 14);
+
+        // 1) 主界面 UI 淡出（200ms）。壁纸留着，因为它和播放页壁纸是同一张图、同一取景。
+        //    缓动必须用 EaseOut：淡出如果用 EaseIn，前 1/3 时间几乎不掉透明度，最后几十毫秒
+        //    才一口气掉完 —— 看上去就是"卡一下然后瞬间消失"。
+        FadeLibraryUi(0, 200, EasingMode.EaseOut, () =>
         {
-            var slide = playerPage.RenderTransform as TranslateTransform;
-            var duration = new Duration(TimeSpan.FromMilliseconds(220));
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            var fadeIn = new DoubleAnimation(1, duration) { EasingFunction = ease };
-            // Collapse the library only once the page is opaque over it: doing it first let the blue
-            // window wash show through the half-faded page, which was the flash in the top-left.
-            fadeIn.Completed += (_, _) =>
-            {
-                sidebarLayer.Visibility = Visibility.Collapsed;
-                libraryLayer.Visibility = Visibility.Collapsed;
-                // The page paints its own opaque backdrop, so the themed one underneath is fully
-                // covered. Leaving it alive costs a full-window gaussian blur (ThemeBlur, up to 60)
-                // on every resize frame, which is most of the hitch while dragging the window edge.
-                themeBackdrop.Visibility = Visibility.Collapsed;
-                playerPage.BeginAnimation(OpacityProperty, null);
-                playerPage.Opacity = 1;
-            };
-            playerPage.BeginAnimation(OpacityProperty, fadeIn);
-            slide?.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, duration) { EasingFunction = ease });
-        }), DispatcherPriority.Render);
+            if (gen != _pageAnimGen) return;
+            sidebarLayer.Visibility = Visibility.Collapsed;
+            libraryLayer.Visibility = Visibility.Collapsed;
+            sidebarLayer.BeginAnimation(UIElement.OpacityProperty, null);
+            libraryLayer.BeginAnimation(UIElement.OpacityProperty, null);
+            sidebarLayer.Opacity = 1;
+            libraryLayer.Opacity = 1;
+        });
+
+        // 2) 背景 200ms 原地淡入；UI + 字幕 120ms 后跟上，180ms 淡入并归位。
+        view.FadeTransition(1, 1, 0, 200, 180, 120, () =>
+        {
+            if (gen != _pageAnimGen) return;
+            _pageAnimating = false;
+            // 页面壁纸已经铺满窗口，下面那层主题壁纸（整窗高斯模糊）留着只是白烧 GPU。
+            // 封面还没到、页面背景还是空的时候先别收，等 OnPlayerBackdropBaked 收。
+            if (view.BackdropReady) themeBackdrop.Visibility = Visibility.Collapsed;
+            view.EndTransition();
+        });
     }
+
+    /// <summary>播放页背景烘好了：这时它才真正盖得住窗口，可以收起下面那层主题壁纸。</summary>
+    private void OnPlayerBackdropBaked()
+    {
+        if (playerPage.Visibility == Visibility.Visible && !_pageClosing && !_pageAnimating)
+            themeBackdrop.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>关闭转场：反过来 —— 播放页 UI 先退，然后曲库 UI 淡回来、播放页背景淡出去。</summary>
     private void CloseNowPlaying()
     {
         if (playerPage.Visibility != Visibility.Visible || _pageClosing) return;
         _pageClosing = true;
-        // Reveal the library underneath straight away so the fade reads as a cross-dissolve, and
-        // restore the minimum size now — the page's relaxed limits must not leak into the library.
-        sidebarLayer.Visibility = Visibility.Visible;
-        libraryLayer.Visibility = Visibility.Visible;
-        themeBackdrop.Visibility = Visibility.Visible;
+        int gen = ++_pageAnimGen;
+
+        // 尺寸先恢复：必须在播放页还盖满窗口时做，否则用户会看到列表页被"挤"一下。
         if (ActualWidth < 1080) Width = 1180;
         if (ActualHeight < 600) Height = 760;
         MinWidth = 1080;
         MinHeight = 600;
+        // 窗口尺寸变了，背景要按新形状重烘，趁页面还盖着先烘好（否则会在淡出途中换一次取景）。
+        _nowPlayingView?.EnsureBackdropReady();
 
-        var fade = new DoubleAnimation(0, new Duration(TimeSpan.FromMilliseconds(150)))
+        var view = _nowPlayingView;
+        if (view == null)
         {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn },
-        };
-        fade.Completed += (_, _) =>
+            FinishClose();
+            return;
+        }
+
+        // 1) 播放页 UI 先退（150ms），背景留在原地。
+        view.FadeTransition(1, 0, 10, 150, 150, 0, () =>
         {
-            playerPage.BeginAnimation(OpacityProperty, null);
-            playerPage.Opacity = 1;
-            playerPage.RenderTransform = Transform.Identity;
-            playerPage.Visibility = Visibility.Collapsed;
-            _pageClosing = false;
-        };
-        playerPage.BeginAnimation(OpacityProperty, fade);
+            if (gen != _pageAnimGen) return;
+            // 2) 曲库 UI 从透明淡回来，同时播放页背景淡出去 —— 两张背景同一取景，中间不跳。
+            if (!_cleanUi)
+            {
+                sidebarLayer.Visibility = Visibility.Visible;
+                libraryLayer.Visibility = Visibility.Visible;
+                sidebarLayer.Opacity = 0;
+                libraryLayer.Opacity = 0;
+                FadeLibraryUi(1, 180, EasingMode.EaseOut, null);
+            }
+            themeBackdrop.Visibility = Visibility.Visible;
+            view.FadeTransition(0, 0, 10, 180, 180, 0, () =>
+            {
+                if (gen != _pageAnimGen) return;
+                FinishClose();
+            });
+        });
     }
 
-    /// <summary>QA: open/close the in-window page without simulating input.</summary>
-    public void DebugOpenPlayerPage() => OpenNowPlaying();    public void DebugClosePlayerPage() => CloseNowPlaying();
+    private void FinishClose()
+    {
+        _pageAnimating = false;
+        sidebarLayer.BeginAnimation(UIElement.OpacityProperty, null);
+        libraryLayer.BeginAnimation(UIElement.OpacityProperty, null);
+        sidebarLayer.Opacity = 1;
+        libraryLayer.Opacity = 1;
+        themeBackdrop.Visibility = Visibility.Visible;
+        _nowPlayingView?.EndTransition();
+        playerPage.Visibility = Visibility.Collapsed;
+        _pageClosing = false;
+        // 清除界面状态下，曲库那两层要保持收起（上面那几行是给正常状态用的）。
+        ApplyCleanUiVisibility();
+    }
+
+    /// <summary>主页 UI（侧栏 + 列表）成组淡入淡出：两条动画都结束了才回调。</summary>
+    private void FadeLibraryUi(double to, int ms, EasingMode mode, Action? completed)
+    {
+        var dur = new Duration(TimeSpan.FromMilliseconds(Math.Max(1, ms)));
+        var ease = new QuadraticEase { EasingMode = mode };
+        int pending = 2;
+        Action step = () =>
+        {
+            if (--pending > 0) return;
+            completed?.Invoke();
+        };
+        foreach (var layer in new FrameworkElement[] { sidebarLayer, libraryLayer })
+        {
+            var anim = new DoubleAnimation(to, dur) { EasingFunction = ease };
+            anim.Completed += (_, _) => step();
+            layer.BeginAnimation(UIElement.OpacityProperty, anim);
+        }
+    }
+
+    /// <summary>QA: open/close the in-window page without simulating input. 转场直接跳到终点，
+    /// 截图不会抓到半透明的一帧。</summary>
+    public void DebugOpenPlayerPage()
+    {
+        OpenNowPlaying();
+        SettlePageTransition();
+    }
+
+    public void DebugClosePlayerPage()
+    {
+        CloseNowPlaying();
+        SettlePageTransition();
+    }
+
+    /// <summary>把转场推到终点：按当前页面可见性决定落到哪一边，并作废还在跑的动画回调。</summary>
+    private void SettlePageTransition()
+    {
+        _pageAnimGen++;
+        _pageAnimating = false;
+        bool pageUp = playerPage.Visibility == Visibility.Visible && !_pageClosing;
+        if (_nowPlayingView != null)
+        {
+            if (pageUp)
+            {
+                // 还在入场途中就落地：直接按"播放页完全显示"收尾。
+                _nowPlayingView.PrepTransition(1, 1, 0);
+            }
+            _nowPlayingView.EndTransition();
+        }
+        if (pageUp)
+        {
+            sidebarLayer.Visibility = Visibility.Collapsed;
+            libraryLayer.Visibility = Visibility.Collapsed;
+            themeBackdrop.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            FinishClose();
+        }
+    }
+
     public NowPlayingView? PlayerView => _nowPlayingView;
     public string DebugPlayerPageState() =>
-        $"visible={playerPage.Visibility} view={(_nowPlayingView != null)} children={playerPage.Children.Count}";
+        $"visible={playerPage.Visibility} view={(_nowPlayingView != null)} children={playerPage.Children.Count} " +
+        $"mirrorLayout={_settings.PlayerMirrorLayout} lyricMirror={_settings.LyricMirror} " +
+        $"stack={( _nowPlayingView != null ? _nowPlayingView.DebugLyricPlane() : "no-view")}";
+
+    /// <summary>QA：手动触发一次翻转动画（截图要抓中间帧）。</summary>
+    internal string DebugPlayFlipSpin() => _nowPlayingView?.PlayFlipSpin() ?? "no-page";
+
+    /// <summary>QA：把过场冻结在一个固定时间点（ms）。</summary>
+    internal void DebugSetFlipAngle(double timeMs) => _nowPlayingView?.DebugSetFlipAngle(timeMs);
+
+    /// <summary>QA：走一遍「字幕透视翻转」开关的真实流程。</summary>
+    internal string DebugToggleMirror() => _nowPlayingView?.DebugToggleMirror() ?? "no-page";
+
+    /// <summary>QA：桌面歌词窗口（验真实路径上的翻转过场）。</summary>
+    internal DesktopLyricsWindow? DebugDesktop => _desktop;
+
+    /// <summary>QA：翻转的当前角度与快照状态。</summary>
+    internal string DebugFlipAngle => _nowPlayingView?.DebugFlipAngle ?? "no-page";
+
+    /// <summary>QA：一键进出「清除界面」，并报出各层当前状态。</summary>
+    internal void DebugToggleCleanUi() => SetCleanUi(!_cleanUi);
+
+    internal string DebugCleanUiState() =>
+        $"clean={_cleanUi} sidebar={sidebarLayer.Visibility} library={libraryLayer.Visibility} " +
+        $"page={playerPage.Visibility} backdrop={themeBackdrop.Visibility} " +
+        $"spectrum={bottomSpectrum?.Visibility} glassButtons={_glassButtons?.Visibility.ToString() ?? "none"}";
 
     /// <summary>
     /// 按 spectrum.json 的 Layer 决定频谱挂在哪一层：
@@ -2565,6 +2778,7 @@ public partial class MainWindow : Window
             case HotkeyAction.Next: _settings.KeyNext = ""; break;
             case HotkeyAction.Previous: _settings.KeyPrevious = ""; break;
             case HotkeyAction.TransparentBg: _settings.KeyTransparentBg = ""; break;
+            case HotkeyAction.CleanUi: _settings.KeyCleanUi = ""; break;
         }
         var normalized = _settings.Normalized();
         _settings.CopyFrom(normalized);
@@ -2612,6 +2826,15 @@ public partial class MainWindow : Window
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        // 清除界面时 Esc 先用来恢复界面（否则一片空白窗口没法退出来）。
+        if (e.Key == Key.Escape && _cleanUi)
+        {
+            SetCleanUi(false);
+            ShowHotkeyToast("界面已恢复");
+            e.Handled = true;
+            base.OnKeyDown(e);
+            return;
+        }
         if (e.Key == Key.Escape && playerPage.Visibility == Visibility.Visible)
         {
             CloseNowPlaying();
@@ -2817,6 +3040,16 @@ public partial class MainWindow : Window
     {
         ScheduleSettingsSave();
 
+        // 顺序很关键，而且必须在这段代码的**最前面**：ShowDesktopLyrics() 本身就会
+        // `_desktop.ApplySettings(_settings)`，把新透视先灌给桌面歌词 —— 那样出场快照拍到的
+        // 已经是翻转后的画面（用户看到的"消失的时候透视就已经变了"）。
+        // 所以先拍快照（旧透视），再让后面的任何一步把新透视应用下去。
+        if (_lastLyricMirror != settings.LyricMirror)
+        {
+            _lastLyricMirror = settings.LyricMirror;
+            _desktop?.PlayFlipSpin();
+        }
+
         SetLyricsCheckbox(settings.Enabled);
         if (settings.Enabled) ShowDesktopLyrics();
         else _desktop?.Hide();
@@ -2929,25 +3162,32 @@ public partial class MainWindow : Window
             _geomLog = "no-src";
             return;
         }
-        double w = themeBackdrop.ActualWidth > 4 ? themeBackdrop.ActualWidth : (Width > 4 ? Width : 0);
-        double h = themeBackdrop.ActualHeight > 4 ? themeBackdrop.ActualHeight : (Height > 4 ? Height : 0);
+        double w = ActualWidth > 4 ? ActualWidth
+            : (themeBackdrop.ActualWidth > 4 ? themeBackdrop.ActualWidth : (Width > 4 ? Width : 0));
+        double h = ActualHeight > 4 ? ActualHeight
+            : (themeBackdrop.ActualHeight > 4 ? themeBackdrop.ActualHeight : (Height > 4 ? Height : 0));
         if (w < 4 || h < 4)
         {
             _geomLog = $"tiny w={w:0.0} h={h:0.0}";
             return;
         }
-        double scale = Math.Max(w / bmp.PixelWidth, h / bmp.PixelHeight);
-        double width = bmp.PixelWidth * scale;
-        double height = bmp.PixelHeight * scale;
+        // 取景统一走 BackdropBlur.CoverSize：窗口多大，就把封面放大到刚好盖满窗口。
+        // 播放页背景用的是同一个函数，所以两个页面的取景不可能再各算一套。
+        var cover = Controls.BackdropBlur.CoverSize(bmp, w, h);
+        double width = cover.Width, height = cover.Height;
         // NaN != NaN: comparing a never-set Width with a number yields NaN, and NaN > 0.5 is false, so
         // the assignment below never happened and the image stayed UniformToFill-sized (the zoom).
-        if (double.IsNaN(themeImage.Width) || double.IsNaN(themeImage.Height)
-            || Math.Abs(themeImage.Width - width) > 0.5 || Math.Abs(themeImage.Height - height) > 0.5)
+        bool resize = double.IsNaN(themeImage.Width) || double.IsNaN(themeImage.Height)
+            || Math.Abs(themeImage.Width - width) > 0.5 || Math.Abs(themeImage.Height - height) > 0.5;
+        if (resize)
         {
             themeImage.Width = width;
             themeImage.Height = height;
             _geomLog = $"set {width:0}x{height:0} (window {w:0}x{h:0})";
         }
+        // 尺寸已经等于 cover 大小了，用 Fill 让它 1:1 铺满这个盒子；再交给 UniformToFill
+        // 只会被布局槽二次裁切（负边距那层盒子比窗口大），取景就又飘了。
+        if (themeImage.Stretch != Stretch.Fill) themeImage.Stretch = Stretch.Fill;
     }
 
     private string _geomLog = "";

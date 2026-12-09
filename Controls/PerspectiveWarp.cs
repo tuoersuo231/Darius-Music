@@ -165,18 +165,26 @@ public static class PerspectiveWarp
 public readonly struct LyricPlane
 {
     public readonly double Angle;
-    /// <summary>Vanishing distance in source pixels (how far the apex sits past the left edge).</summary>
+    /// <summary>Vanishing distance in source pixels (how far the apex sits past the far edge).</summary>
     public readonly double Camera;
     public readonly double Fit;
-    /// <summary>Scale at x = width, the near edge the fit pins to the column width.</summary>
+    /// <summary>Scale at the near edge the fit pins to the column width.</summary>
     public readonly double Near;
     /// <summary>Fan gain actually applied (0 = flat, 1 = full tilt at this angle).</summary>
     public readonly double Strength;
 
+    /// <summary>
+    /// 透视方向反转：默认近端在右（由右往左收），反转后近端在左（由左向右收）。
+    /// 只反转"远近的分布"，不反转字本身 —— <see cref="MapX"/> 仍然是 x 的单调递增函数，
+    /// 所以字形不会被镜像成反字。
+    /// </summary>
+    public readonly bool Mirror;
+
     private readonly double _apex;
     private readonly double _gain;
+    private readonly double _width;
 
-    private LyricPlane(double angle, double apex, double gain, double fit, double near)
+    private LyricPlane(double angle, double apex, double gain, double fit, double near, double width, bool mirror)
     {
         Angle = angle;
         Camera = apex;
@@ -185,12 +193,15 @@ public readonly struct LyricPlane
         Fit = fit;
         Near = near;
         Strength = gain;
+        _width = width;
+        Mirror = mirror;
     }
 
     /// <summary>Tilt at which the fan is at its "reference" strength; kept for the doc value only.</summary>
     private const double FullTiltDegrees = 45.0;
 
-    public static LyricPlane For(double width, double angleDeg, double vanishingOffset, double fanReference = 0)
+    public static LyricPlane For(double width, double angleDeg, double vanishingOffset, double fanReference = 0,
+        bool mirror = false)
     {
         double apex = Math.Max(width * Math.Max(vanishingOffset, 0.05), 40);
         double maxRatio = Math.Max(1.01, PerspectiveWarp.MaxDepthRatio);
@@ -212,7 +223,7 @@ public readonly struct LyricPlane
 
         double end = 1 + gain * width / apex;
         double fit = width / Math.Max(width * (0.5 + 0.5 * end), 1);
-        return new LyricPlane(angleDeg, apex, gain, fit, end * fit);
+        return new LyricPlane(angleDeg, apex, gain, fit, end * fit, width, mirror);
     }
 
     /// <summary>Gain at the end of the slider's travel. Tuned so the default vanishing point (1.6
@@ -224,13 +235,27 @@ public readonly struct LyricPlane
     public const double MaxSliderDegrees = 85.0;
 
     /// <summary>Glyph scale at source column <paramref name="x"/> (equal on both axes).</summary>
-    public double Scale(double x) => (1 + _gain * x / _apex) * Fit;
+    public double Scale(double x) => Mirror
+        ? (1 + _gain * Math.Clamp(_width - x, 0, _width) / _apex) * Fit
+        : (1 + _gain * Math.Clamp(x, 0, _width) / _apex) * Fit;
 
     /// <summary>
     /// Source column → rendered x. The far end is pulled in slightly so the column reads as a plane
     /// instead of a rectangle, without the horizontal squeeze a cos(angle) factor would add.
+    ///
+    /// 反转时改成 <c>width − X(width − x)</c>：几何上是把整个梯形左右翻过来，但因为 X 单调，
+    /// 这个映射对 x 仍然单调递增，所以字不会被翻成镜像文字。
     /// </summary>
-    public double MapX(double x) => x * (1 + 0.5 * _gain * x / _apex) * Fit;
+    public double MapX(double x)
+    {
+        if (!Mirror)
+        {
+            double clamped = Math.Clamp(x, 0, _width);
+            return clamped * (1 + 0.5 * _gain * clamped / _apex) * Fit;
+        }
+        double u = Math.Clamp(_width - x, 0, _width);
+        return _width - u * (1 + 0.5 * _gain * u / _apex) * Fit;
+    }
 
     public Point Map(double x, double v) => new(MapX(x), v * Scale(x));
 

@@ -25,6 +25,8 @@ public partial class HotkeyWindow : Window
         (HotkeyAction.Previous, "上一首", AppSettings.DefaultKeyPrevious),
         // 没有默认键：由用户自己设置。
         (HotkeyAction.TransparentBg, "背景实色 / 全透明", ""),
+        // 同样没有默认键：清除界面（只留背景色 / 背景图 / 频谱；播放页的 UI 也清掉，字幕保留）。
+        (HotkeyAction.CleanUi, "清除界面（只留背景和字幕）", ""),
     };
 
     private readonly AppSettings _settings;
@@ -93,6 +95,7 @@ public partial class HotkeyWindow : Window
         HotkeyAction.Next => _settings.KeyNext,
         HotkeyAction.Previous => _settings.KeyPrevious,
         HotkeyAction.TransparentBg => _settings.KeyTransparentBg,
+        HotkeyAction.CleanUi => _settings.KeyCleanUi,
         _ => "",
     };
 
@@ -106,6 +109,7 @@ public partial class HotkeyWindow : Window
             case HotkeyAction.Next: _settings.KeyNext = text; break;
             case HotkeyAction.Previous: _settings.KeyPrevious = text; break;
             case HotkeyAction.TransparentBg: _settings.KeyTransparentBg = text; break;
+            case HotkeyAction.CleanUi: _settings.KeyCleanUi = text; break;
         }
     }
 

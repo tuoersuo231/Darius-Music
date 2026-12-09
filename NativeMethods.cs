@@ -191,6 +191,9 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
     /// <summary>Bottom of the whole z-order: because HWND_NOTOPMOST alone only puts a window at the TOP
     /// of the non-topmost band (still over every normal app), switching 显示在其他应用上层 off has to
     /// sink explicitly, or nothing visibly changes until Windows re-stacks the screen.</summary>

@@ -21,6 +21,7 @@ public sealed class DesktopLyricsWindow : Window
 {
     private readonly PlayerController _player;
     private AppSettings _settings;
+    private double _appliedLineWidth = -1;
     private readonly LyricStackView _stack;
     private readonly StackPanel _meta;
     private readonly TextBlock _metaTitle;
@@ -757,10 +758,41 @@ public sealed class DesktopLyricsWindow : Window
         _lyricsHost.OpacityMask = brush;
     }
 
+    /// <summary>
+    /// 「字幕透视翻转」的过场：原字幕加速向上移出并渐隐（0.5 s）→ 空档 0.1 s →
+    /// 翻转后的字幕从下移入，起步最快、一路变慢（0.8 s）。
+    /// 算法在 <see cref="Controls.LyricStackView.BeginFlip"/>，播放页用的是同一套。
+    /// </summary>
+    public void PlayFlipSpin()
+    {
+        if (Visibility != Visibility.Visible) return;
+        _stack.BeginFlip();
+    }
+
+    /// <summary>QA：把过场冻结在某个时间点（ms）。</summary>
+    public void DebugSetFlipAngle(double timeMs) => _stack.DebugFreezeFlip(timeMs);
+
+    /// <summary>QA：立刻结束过场，回到正常绘制。</summary>
+    public void DebugEndFlipSpin() => _stack.EndFlip();
+
+    /// <summary>QA：过场状态。</summary>
+    public string DebugSpinState => _stack.DebugFlipState;
+
     public void ApplySettings(AppSettings settings)
     {
+        // 「歌词行宽」变了会让窗口变宽；窗口里的歌词列是居中的，Left 不变的话整列会横移半格。
+        // 这里把 WindowX 反向补偿半个宽度差，列在屏幕上的位置就钉住不动。
+        if (ActualWidth > 1 && _appliedLineWidth > 0 &&
+            Math.Abs(settings.LineWidth - _appliedLineWidth) > 0.5 && settings.CustomPosition)
+        {
+            settings.WindowX -= (settings.LineWidth - _appliedLineWidth) / 2;
+        }
+        _appliedLineWidth = settings.LineWidth;
+
         _settings = settings;
         ApplyOverlayTopmost();
+        // 扇形的张角不该随列宽变化：窄列按 width/540 收 gain（和播放页 FanReferenceWidth 同一个机制）。
+        _stack.FanReferenceWidth = 540;
         _stack.ApplySettings(settings, 1.0);
         ApplyPerspective(settings.Perspective, settings.TiltAngle);
 

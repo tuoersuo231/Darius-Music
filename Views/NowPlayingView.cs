@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
@@ -50,12 +51,24 @@ public sealed class NowPlayingView : Grid
     private BitmapSource? _blurred;
     private BitmapSource? _blurredFor;
     private double _blurredRadius = -1;
+    private int _blurredW;      // 烘焙尺寸也是缓存键的一部分：窗口一变就要重烘
+    private int _blurredH;
+    private DispatcherTimer? _backdropTimer;   // 拖窗口时给背景重烘做防抖
     private DispatcherTimer? _resizeDebounce;
     private DispatcherTimer? _resizeRelease;
     private bool _resizeHold;
     private readonly Image _backdrop = new();
     private readonly Rectangle _scrim = new();
+    private readonly Rectangle _base = new();       // 页面深色底板（跟着背景层一起淡入淡出）
     private readonly Grid _content = new();
+
+    // 转场用的两个可独立动画的层：背景层（壁纸 + 压暗）和 UI 层（封面 / 字幕 / 控件 / 顶栏）。
+    // 入场时只有 UI 层淡入并轻轻上浮，背景层原地淡入、不位移 —— 背景不会跟着"弹"。
+    private readonly Grid _backLayer = new();
+    private readonly Grid _ui = new();
+    private readonly TranslateTransform _uiLift = new();
+    /// <summary>界面元素是否显示（「清除界面」把它置 false，只留背景 + 字幕）。</summary>
+    private bool _chromeVisible = true;
 
     private readonly Border _coverFrame;
     private readonly TextBlock _coverGlyph;
@@ -90,12 +103,18 @@ public sealed class NowPlayingView : Grid
     private bool _initialised;
     private bool _dragging;
     private bool _compactHeader = true;
+
+    /// <summary>10 圈总共 0.3 s（每秒 33 圈）：快到只剩一片残影，过程本来就该看不清。</summary>
+    private const int FlipTurns = 10;
+    private const double FlipTotalSeconds = 0.3;
     private StackPanel? _headerStack;
     private Panel? _headerParent;
     private int _lastCueIndex = -2;
 
     public event Action? BackRequested;
     public event Action? DesktopLyricsToggled;
+    /// <summary>页面上的开关改了全局设置 —— 主窗口要据此把设置推给桌面歌词等其它窗口。</summary>
+    public event Action? SettingsChanged;
 
     /// <summary>播放页里那份频谱（夹在背景和内容之间）。</summary>
     private Controls.SpectrumView? _spectrum;
@@ -115,7 +134,11 @@ public sealed class NowPlayingView : Grid
         _player = player;
         _settings = settings;
 
-        Background = new SolidColorBrush(Color.FromRgb(0x07, 0x08, 0x0B));
+        // 页面底板不能画在这个 Grid 自己的 Background 上：转场时"背景层"是从透明淡入的，
+        // 外层若是不透明的深色，主页一消失就是一整屏黑（这就是转场黑屏的来源）。
+        // 深色底板放进 _backLayer 的最底下，跟壁纸、压暗一起淡入淡出；没封面时它仍然是页面的底色。
+        // 外层的 Transparent 只用来让这块区域参与命中测试（点击页面背景能关掉 ⋯ 面板）。
+        Background = Brushes.Transparent;
         ClipToBounds = true;
         System.Windows.Documents.TextElement.SetForeground(this, (Brush)Application.Current.Resources["TextBrush"]);
         System.Windows.Documents.TextElement.SetFontFamily(this, (FontFamily)Application.Current.Resources["UiFont"]);
@@ -125,9 +148,14 @@ public sealed class NowPlayingView : Grid
         // The source is a deliberately low-resolution blur, so Fant ("HighQuality") was paying for
         // detail that is not there; bilinear sampling of a blurred image is indistinguishable and
         // was 15.6 ms of the page's software draw cost.
-        _backdrop.Stretch = Stretch.UniformToFill;
+        // 烘出来的图已经是「盖满窗口」的那一块，Fill 才能 1:1 贴上去；
+        // UniformToFill 会再裁一次（窗口比例和烘图比例本该相同，差一点就偏）。
+        _backdrop.Stretch = Stretch.Fill;
         RenderOptions.SetBitmapScalingMode(_backdrop, BitmapScalingMode.Linear);
         _backdrop.Opacity = 0.9;
+
+        // 底板的颜色：以前是外层 Grid 的 Background，现在挪到背景层最底下（见构造开头）。
+        _base.Fill = new SolidColorBrush(Color.FromRgb(0x07, 0x08, 0x0B));
 
         _scrim.Fill = new LinearGradientBrush
         {
@@ -321,7 +349,13 @@ public sealed class NowPlayingView : Grid
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
         };
-        _lyricsHost = new Border { Child = new Grid { Children = { _stack, _noLyrics } }, Background = Brushes.Transparent };
+        // ClipToBounds：翻转过场会让整块字幕向上/向下滑出，不裁的话它会滑到顶栏和封面列上面去。
+        _lyricsHost = new Border
+        {
+            Child = new Grid { Children = { _stack, _noLyrics } },
+            Background = Brushes.Transparent,
+            ClipToBounds = true,
+        };
 
         _content.ClipToBounds = true;
 
@@ -382,10 +416,20 @@ public sealed class NowPlayingView : Grid
             Visibility = Visibility.Collapsed,
         };
 
-        _root.Children.Add(_backdrop);
-        _root.Children.Add(_scrim);
+        // 背景层：深色底板 + 壁纸 + 压暗。它是转场里"不动"的那一半（只变透明度）。
+        _backLayer.Children.Add(_base);
+        _backLayer.Children.Add(_backdrop);
+        _backLayer.Children.Add(_scrim);
+
+        // UI 层：封面色块 / 歌词 / 进度 / 控键 / 顶栏两个图标按钮，作为一个整体淡入上浮。
+        _ui.Children.Add(_content);
+        _ui.Children.Add(_backButton);
+        _ui.Children.Add(_moreButton);
+        _ui.RenderTransform = _uiLift;
+
+        _root.Children.Add(_backLayer);
         // 频谱夹在背景和内容之间：只在 Layer=backdrop 时显示（overlay 模式下主页那个实例
-        // 本来就盖在播放页上面）。
+        // 本来就盖在播放页上面）。它自成一层（ZIndex 可被设置抬到歌词之上），所以不塞进上面两层。
         var spectrum = new Controls.SpectrumView
         {
             VerticalAlignment = VerticalAlignment.Bottom,
@@ -396,16 +440,34 @@ public sealed class NowPlayingView : Grid
         spectrum.ForceOn = true;                          // 播放页这一份由它自己的开关决定
         spectrum.Suppressed = !_settings.PlayerSpectrum;   // 默认关：播放页底部那条频谱太抢
         _root.Children.Add(spectrum);
-        _root.Children.Add(_content);
         ApplySpectrumOrder();
-        _root.Children.Add(_backButton);
-        _root.Children.Add(_moreButton);
+        _root.Children.Add(_ui);
         _root.Children.Add(_moreScrim);
         _root.Children.Add(_moreHost);
         Children.Add(_root);
 
         Loaded += (_, _) => EnsureInitialised();
         SizeChanged += OnSizeChanged;
+        // 背景按窗口形状取景，尺寸一变就得重烘（否则和曲库壁纸的取景会分叉）。
+        // 拖窗口时 SizeChanged 每帧都来，烘一次要重新渲染+高斯模糊，所以做 120ms 防抖：
+        // 手停下来才重烘一次，拖动过程中背景稍微拉伸一下看不出来。
+        SizeChanged += (_, _) =>
+        {
+            if (_backdropTimer == null)
+            {
+                _backdropTimer = new DispatcherTimer(DispatcherPriority.Background)
+                {
+                    Interval = TimeSpan.FromMilliseconds(120),
+                };
+                _backdropTimer.Tick += (_, _) =>
+                {
+                    _backdropTimer!.Stop();
+                    RebuildBackdrop();
+                };
+            }
+            _backdropTimer.Stop();
+            _backdropTimer.Start();
+        };
         _player.TrackChanged += OnTrackChanged;
         _player.CoverChanged += OnCoverArrived;
         _player.LyricsChanged += OnLyricsChanged;
@@ -428,6 +490,29 @@ public sealed class NowPlayingView : Grid
 
     /// <summary>Rebuilds the arrangement; the shared elements are re-parented, so this only runs when
     /// the window crosses the portrait/wide threshold or changes size while portrait.</summary>
+    /// <summary>「清除界面」用：只留背景层 + 字幕（频谱是独立一层，不受影响）。
+    /// 封面 / 歌名 / 进度 / 控键 / 顶栏两个按钮全部藏掉。
+    /// 用 Hidden 而不是 Collapsed —— 布局一格都不动，字幕不会重排、不会跳位置。</summary>
+    internal void SetChromeVisible(bool visible)
+    {
+        _chromeVisible = visible;
+        ApplyChromeVisible();
+    }
+
+    private void ApplyChromeVisible()
+    {
+        bool on = _chromeVisible;
+        _backButton.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        _moreButton.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var child in _content.Children)
+        {
+            if (child is not UIElement element) continue;
+            if (ReferenceEquals(element, _lyricsHost)) continue;   // 字幕：唯一不许动的东西
+            element.Visibility = on ? Visibility.Visible : Visibility.Hidden;
+        }
+        if (!on) CloseMoreMenu();
+    }
+
     private void BuildLayout(bool wide)
     {
         _wide = wide;
@@ -444,25 +529,59 @@ public sealed class NowPlayingView : Grid
 
         if (wide)
         {
-            _content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(400) });
-            _content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // 左右对调：歌词列拿左侧的星号宽度，封面/歌名/控制那条挪到右边 400。
+            bool mirror = _settings.PlayerMirrorLayout;
+            _content.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = mirror ? new GridLength(1, GridUnitType.Star) : new GridLength(400),
+            });
+            _content.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = mirror ? new GridLength(400) : new GridLength(1, GridUnitType.Star),
+            });
             _content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var left = new Grid { Margin = new Thickness(44, 40, 28, 36) };
+            var left = new Grid
+            {
+                Margin = mirror ? new Thickness(28, 40, 44, 36) : new Thickness(44, 40, 28, 36),
+            };
             left.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             left.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             left.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
+            var head = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                // 整条右移到歌词右侧之后，把「歌名 + 封面」也贴到右边，否则 400 宽的列里左边空一大块。
+                HorizontalAlignment = mirror ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            };
             _coverFrame.Width = 86;
             _coverFrame.Height = 86;
             _coverFrame.CornerRadius = new CornerRadius(0);
-            _coverFrame.HorizontalAlignment = HorizontalAlignment.Left;
-            _coverFrame.VerticalAlignment = VerticalAlignment.Top;
-            head.Children.Add(_coverFrame);
-            _info.Margin = new Thickness(16, 2, 0, 0);
+            _coverFrame.HorizontalAlignment = mirror ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            // 对调后小封面是"跟在歌名后面"的一个尾随缩略图：竖向跟着歌名块居中。
+            _coverFrame.VerticalAlignment = mirror ? VerticalAlignment.Center : VerticalAlignment.Top;
+            _coverFrame.Margin = mirror ? new Thickness(16, 0, 0, 0) : new Thickness(0);
+            _info.Margin = mirror ? new Thickness(0, 2, 0, 0) : new Thickness(16, 2, 0, 0);
             _info.VerticalAlignment = VerticalAlignment.Center;
-            head.Children.Add(_info);
+            // 对调后歌名的字整块靠右排（右对齐），封面才接得住它。
+            _info.HorizontalAlignment = mirror ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            _title.TextAlignment = mirror ? TextAlignment.Right : TextAlignment.Left;
+            _artist.TextAlignment = mirror ? TextAlignment.Right : TextAlignment.Left;
+            // 400 宽的面板里，封面 86 + 间距 16 之后只剩 ~226：不夹住的话长歌名/多歌手会把
+            // 整块往旁边顶出去（右对齐时连封面都会被挤出面板）。
+            _info.MaxWidth = 400 - 86 - 16 - 28 - 44;
+            if (mirror)
+            {
+                // 歌名在前、封面在后（右边）。
+                head.Children.Add(_info);
+                head.Children.Add(_coverFrame);
+            }
+            else
+            {
+                head.Children.Add(_coverFrame);
+                head.Children.Add(_info);
+            }
             _headerParent = head;
             left.Children.Add(head);
 
@@ -477,9 +596,10 @@ public sealed class NowPlayingView : Grid
             Grid.SetRow(bottom, 2);
             left.Children.Add(bottom);
 
+            Grid.SetColumn(left, mirror ? 1 : 0);
             _content.Children.Add(left);
-            Grid.SetColumn(_lyricsHost, 1);
-            _lyricsHost.Margin = new Thickness(0, 24, 40, 24);
+            Grid.SetColumn(_lyricsHost, mirror ? 0 : 1);
+            _lyricsHost.Margin = mirror ? new Thickness(40, 24, 0, 24) : new Thickness(0, 24, 40, 24);
             _content.Children.Add(_lyricsHost);
         }
         else
@@ -523,6 +643,8 @@ public sealed class NowPlayingView : Grid
             SetCompactHeader(_compactHeader);
         }
         UpdateCoverSize();
+        // 重新搭过一次布局：「清除界面」的隐藏状态要重新落到新的子元素上。
+        ApplyChromeVisible();
     }
 
     /// <summary>Removes the reused elements from whichever panel currently owns them.</summary>
@@ -541,6 +663,11 @@ public sealed class NowPlayingView : Grid
     {
         _compactHeader = compact;
         if (_wide || _headerStack == null) return;
+        // 竖版（含宽版对调后的回退）一律回到左对齐：镜像版式把歌名设成右对齐了，这里不还原的话
+        // 切回竖版仍会是右对齐、封面间距也还在。
+        _info.HorizontalAlignment = HorizontalAlignment.Left;
+        _title.TextAlignment = TextAlignment.Left;
+        _artist.TextAlignment = TextAlignment.Left;
 
         if (compact)
         {
@@ -751,9 +878,10 @@ public sealed class NowPlayingView : Grid
         _blurTimer.Start();
     }
 
-    /// <summary>Bakes the blurred cover into a small bitmap instead of putting a live BlurEffect on a
-    /// window-sized image: a live blur re-renders every resize frame (which made dragging stutter),
-    /// a 480 px bitmap just gets scaled, which is free.</summary>
+    /// <summary>Bakes the blurred backdrop instead of putting a live BlurEffect on a window-sized
+    /// image: a live blur re-renders every resize frame (which made dragging stutter).
+    /// 烘焙尺寸按**窗口长边 640px** 取，取景用 cover（和曲库壁纸同一个 <see cref="Controls.BackdropBlur.CoverSize"/>），
+    /// 显示时 Stretch=Fill 1:1 贴上，这样两个页面的背景取景完全一致。</summary>
     private void RebuildBackdrop()
     {
         double radius = Math.Clamp(_settings.PlayerBackdropBlur, 0, 80);
@@ -763,15 +891,29 @@ public sealed class NowPlayingView : Grid
             _blurredFor = null;
             return;
         }
-        if (ReferenceEquals(_blurredFor, _cover) && Math.Abs(_blurredRadius - radius) < 0.5 && _blurred != null)
+
+        // 背景必须按**窗口的形状**取景（cover），不是按封面的形状。
+        // 以前烘的是 480×(480*封面比例)，再靠 UniformToFill 二次裁到窗口 —— 两个页面各算一套，
+        // 窗口一改尺寸取景就不一样。现在和曲库壁纸共用 BackdropBlur.CoverSize / FillRect：
+        // 烘出来的图本身就是「盖满窗口」的那一块，显示时 Stretch=Fill 1:1 贴上，不再二次裁切。
+        double tw = ActualWidth > 4 ? ActualWidth : _root.ActualWidth;
+        double th = ActualHeight > 4 ? ActualHeight : _root.ActualHeight;
+        if (tw < 4 || th < 4)
+        {
+            tw = Math.Max(4, _cover.PixelWidth);
+            th = Math.Max(4, _cover.PixelHeight);
+        }
+        double k = Math.Min(1.0, 640.0 / Math.Max(tw, th));
+        int w = Math.Max(2, (int)Math.Round(tw * k));
+        int h = Math.Max(2, (int)Math.Round(th * k));
+        double radiusPx = radius * k;
+
+        if (ReferenceEquals(_blurredFor, _cover) && Math.Abs(_blurredRadius - radius) < 0.5
+            && _blurred != null && _blurredW == w && _blurredH == h)
         {
             _backdrop.Source = _blurred;
             return;
         }
-
-        const int w = 480;
-        int h = Math.Max(1, (int)Math.Round(w * (double)_cover.PixelHeight / Math.Max(1, _cover.PixelWidth)));
-        double radiusPx = radius * w / Math.Max(1, _cover.PixelWidth);
 
         // BlurEffect samples past the visual's own bounds, so baking straight into a w×h bitmap
         // leaves a translucent rim — stretched over the window that rim is the dark band that ringed
@@ -819,7 +961,99 @@ public sealed class NowPlayingView : Grid
         _blurred = blurred;
         _blurredFor = _cover;
         _blurredRadius = radius;
+        _blurredW = w;
+        _blurredH = h;
         _backdrop.Source = blurred;
+        BackdropBaked?.Invoke();
+    }
+
+    /// <summary>背景已经烘好、能盖住窗口了。主窗口用它决定什么时候收起下面那层主题壁纸：
+    /// 封面还没到、烘不出背景时先留着，免得转场结束后露出页面的深色底。</summary>
+    internal event Action? BackdropBaked;
+
+    internal bool BackdropReady => _backdrop.Source != null;
+
+    // ---------- 页面转场（主页 ⇄ 播放页） ----------
+    //
+    // 旧做法是把整页（含背景壁纸）一起淡入 + 向上 14px。窗口下方还留着曲库那层壁纸，两张
+    // 同一张图错开十几像素叠着，看起来就是"背景在弹一下"；而且中途还要做布局收放，会闪一帧。
+    // 现在页面内部拆成"背景层"和"UI 层"两半：
+    //   · 背景层：原地淡入淡出，不位移、不缩放、不重裁 → 和下面那层曲库壁纸是同一取景，肉眼是
+    //     "清晰度/暗度"的平滑过渡，没有位移感；
+    //   · UI 层：封面 / 字幕 / 进度 / 控键整体淡入并轻轻上浮 12px，等背景稳了才出来。
+    // 两段分开走，于是转场读起来就是：主界面 UI 消失 → 播放页的 UI 和字幕浮出来。
+
+    /// <summary>转场起点：把两层直接按给定透明度摆好（不做动画）。</summary>
+    internal void PrepTransition(double backdropAlpha, double uiAlpha, double uiLift)
+    {
+        SetLayerAlpha(_backLayer, backdropAlpha);
+        SetLayerAlpha(_ui, uiAlpha);
+        _uiLift.BeginAnimation(TranslateTransform.YProperty, null);
+        _uiLift.Y = uiLift;
+        if (_spectrum != null)
+        {
+            _spectrum.BeginAnimation(OpacityProperty, null);
+            _spectrum.Opacity = backdropAlpha;
+        }
+    }
+
+    private static void SetLayerAlpha(UIElement element, double alpha)
+    {
+        element.BeginAnimation(OpacityProperty, null);
+        element.Opacity = alpha;
+    }
+
+    /// <summary>把两层推到目标值。背景层和 UI 层各走自己的时长 / 延迟，互不牵连；
+    /// 两个动画都结束后才回调（回调只跑一次，调用方自己用代号判重）。</summary>
+    internal void FadeTransition(double backdropTo, double uiTo, double liftTo,
+                                 int backdropMs, int uiMs, int uiDelayMs, Action? completed = null)
+    {
+        int pending = _spectrum == null ? 3 : 4;
+        Action step = () => { if (--pending == 0) completed?.Invoke(); };
+
+        var backEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var backDur = new Duration(TimeSpan.FromMilliseconds(Math.Max(1, backdropMs)));
+        var backAnim = new DoubleAnimation(backdropTo, backDur) { EasingFunction = backEase };
+        backAnim.Completed += (_, _) => step();
+        _backLayer.BeginAnimation(OpacityProperty, backAnim);
+        if (_spectrum != null)
+        {
+            var sAnim = new DoubleAnimation(backdropTo, backDur) { EasingFunction = backEase };
+            sAnim.Completed += (_, _) => step();
+            _spectrum.BeginAnimation(OpacityProperty, sAnim);
+        }
+
+        var uiEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var uiDur = new Duration(TimeSpan.FromMilliseconds(Math.Max(1, uiMs)));
+        var delay = TimeSpan.FromMilliseconds(Math.Max(0, uiDelayMs));
+        var uiAnim = new DoubleAnimation(uiTo, uiDur) { EasingFunction = uiEase, BeginTime = delay };
+        uiAnim.Completed += (_, _) => step();
+        _ui.BeginAnimation(OpacityProperty, uiAnim);
+        var liftAnim = new DoubleAnimation(liftTo, uiDur) { EasingFunction = uiEase, BeginTime = delay };
+        liftAnim.Completed += (_, _) => step();
+        _uiLift.BeginAnimation(TranslateTransform.YProperty, liftAnim);
+    }
+
+    /// <summary>转场收尾：清掉动画残留，把两层固定成"完全显示"，后面的绘制不受影响。</summary>
+    internal void EndTransition()
+    {
+        SetLayerAlpha(_backLayer, 1);
+        SetLayerAlpha(_ui, 1);
+        _uiLift.BeginAnimation(TranslateTransform.YProperty, null);
+        _uiLift.Y = 0;
+        if (_spectrum != null)
+        {
+            _spectrum.BeginAnimation(OpacityProperty, null);
+            _spectrum.Opacity = 1;
+        }
+    }
+
+    /// <summary>先把布局跑完再烘背景：页面刚变 Visible 时 ActualWidth 还是 0，照封面比例烘出来
+    /// 的取景会和曲库壁纸分叉（转场第一帧就能看出来）。</summary>
+    internal void EnsureBackdropReady()
+    {
+        UpdateLayout();
+        RebuildBackdrop();
     }
 
     /// <summary>Pushes the Player* settings into the lyric renderer through a throwaway copy of the
@@ -850,6 +1084,9 @@ public sealed class NowPlayingView : Grid
         view.GlowColor = _settings.PlayerGlowColor;
         view.TextColor = _settings.PlayerTextColor;
         view.Perspective = _settings.PlayerPerspective;
+        // 只有「字幕透视翻转」管透视方向。「播放页左右对调」只管版式，不再顺手把透视也锁成反向
+        // —— 那样对调之后就没法单独调透视了（用户看到的"透视被锁定"就是这个或运算）。
+        view.LyricMirror = _settings.LyricMirror;
         view.TiltAngle = _settings.PlayerTiltAngle;
         view.VanishingOffset = _settings.PlayerVanishingOffset;
         // The current line is drawn at CurrentScale, so it grows past the column width; the desktop
@@ -1090,6 +1327,21 @@ public sealed class NowPlayingView : Grid
             v => $"{v:0}°", v => _settings.PlayerTiltAngle = Math.Round(v));
         SliderRow(stack, "交点位置", 0.4, 4.0, _settings.PlayerVanishingOffset,
             v => $"{v:0.0}× 列宽", v => _settings.PlayerVanishingOffset = Math.Round(v, 2));
+        // 透视方向：默认近端在右（由右往左收）；开启后镜像成近端在左（由左向右收）。
+        // 点下去的同时播一次翻转过场（原字幕向上移出 → 空档 → 翻转后的字幕从下移入）。
+        SwitchRow(stack, "字幕透视翻转", _settings.LyricMirror, on =>
+        {
+            _settings.LyricMirror = on;
+            PlayFlipSpin();
+        });
+        // 版式左右对调：歌词挪到左边，封面/歌名/控制那条挪到右边。
+        // 透视方向不跟着翻 —— 那是「字幕透视翻转」自己的事，两个开关互不锁定。
+        // 对调版式时**不**播翻转动画：只是把两列换个位置，字幕不用翻。
+        SwitchRow(stack, "播放页左右对调", _settings.PlayerMirrorLayout, on =>
+        {
+            _settings.PlayerMirrorLayout = on;
+            BuildLayout(_wide);
+        });
         SwitchRow(stack, "显示翻译", _settings.PlayerTranslation, on => _settings.PlayerTranslation = on);
         // The three glow rows live in their own panel so they can be dimmed while 歌词辉光 is off —
         // dragging 强度 with the switch off changed a number that had no effect, which is exactly
@@ -1132,6 +1384,36 @@ public sealed class NowPlayingView : Grid
         });
         return stack;
     }
+
+    /// <summary>
+    /// 翻转过场：点「字幕透视翻转」时，原字幕向上移出并渐隐（0.2 s）→ 空档（0.1 s）→
+    /// 翻转后的字幕从下移入，速度是一条由快变慢的曲线（0.8 s）。
+    /// 算法见 <see cref="Controls.LyricStackView.BeginFlip"/>，桌面歌词用的是同一套。
+    /// </summary>
+    internal string PlayFlipSpin()
+    {
+        if (!_initialised) return "skip: not initialised";
+        if (_stack.ActualWidth < 2 || _stack.ActualHeight < 2)
+            return $"skip: stack {_stack.ActualWidth:0}x{_stack.ActualHeight:0}";
+        _stack.BeginFlip();
+        return $"flip out 0.3s (accel+fade) + gap 0.1s + in 0.6s (120/75/40/15) = 1.0s on stack " +
+               $"{_stack.ActualWidth:0}x{_stack.ActualHeight:0}";
+    }
+
+    /// <summary>QA：把过场冻结在某个时间点（ms），用来抓帧。</summary>
+    internal void DebugSetFlipAngle(double timeMs) => _stack.DebugFreezeFlip(timeMs);
+
+    /// <summary>QA：走一遍「字幕透视翻转」开关的真实流程（改设置 → 播过场 → 应用设置）。</summary>
+    internal string DebugToggleMirror()
+    {
+        _settings.LyricMirror = !_settings.LyricMirror;
+        string note = PlayFlipSpin();
+        ApplyPlayerSettings();
+        return $"{note} mirror={_settings.LyricMirror}";
+    }
+
+    /// <summary>QA：过场的当前状态。</summary>
+    internal string DebugFlipAngle => _stack.DebugFlipState;
 
     /// <summary>QA：切换「字幕在频谱之上」。</summary>
     /// <summary>QA：播放页频谱的开关状态。</summary>
@@ -1204,8 +1486,14 @@ public sealed class NowPlayingView : Grid
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        toggle.Checked += (_, _) => { apply(true); SettingsStore.Save(_settings); ApplyPlayerSettings(); };
-        toggle.Unchecked += (_, _) => { apply(false); SettingsStore.Save(_settings); ApplyPlayerSettings(); };
+        toggle.Checked += (_, _) =>
+        {
+            apply(true); SettingsStore.Save(_settings); ApplyPlayerSettings(); SettingsChanged?.Invoke();
+        };
+        toggle.Unchecked += (_, _) =>
+        {
+            apply(false); SettingsStore.Save(_settings); ApplyPlayerSettings(); SettingsChanged?.Invoke();
+        };
         grid.Children.Add(toggle);
         parent.Children.Add(grid);
         _rowLabels.Add(label);
@@ -1368,6 +1656,17 @@ public sealed class NowPlayingView : Grid
 
     /// <summary>QA: the smallest alpha on each border of the baked backdrop. Anything below 255 is a
     /// translucent rim, which is what a dark band around the page looks like at the pixel level.</summary>
+    /// <summary>QA: 播放页背景的「源尺寸 / 元素尺寸 / 铺法」，和
+    /// <see cref="Views.MainWindow"/> 的 <c>DebugSaveThemeImage</c> 输出对账用。</summary>
+    internal string DebugBackdropGeometry()
+    {
+        if (_backdrop.Source is not BitmapSource b)
+            return $"src=null root={_root.ActualWidth:0}x{_root.ActualHeight:0}";
+        return $"src={b.PixelWidth}x{b.PixelHeight} size={_backdrop.ActualWidth:0}x{_backdrop.ActualHeight:0} " +
+               $"stretch={_backdrop.Stretch} root={_root.ActualWidth:0}x{_root.ActualHeight:0} " +
+               $"viewport={ActualWidth:0}x{ActualHeight:0}";
+    }
+
     public string DebugBackdropEdge()
     {
         if (_blurred == null) return "backdrop=null";
@@ -1448,6 +1747,9 @@ public sealed class NowPlayingView : Grid
 
     /// <summary>QA: the karaoke numbers of the reading line (see LyricStackView.DebugKaraoke).</summary>
     public string DebugKaraoke => _stack.DebugKaraoke;
+
+    /// <summary>QA：字幕 3D 平面的实际参数（透视开没开、翻没翻、倾斜角）。</summary>
+    public string DebugLyricPlane() => _stack.DebugPlaneState;
 
     /// <summary>QA: build every word's karaoke ink at once, so a pinned still shows the full fill.</summary>
     public void DebugBuildAllWordParts() => _stack.DebugBuildAllWordParts();

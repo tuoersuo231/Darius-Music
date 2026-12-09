@@ -83,9 +83,11 @@ public static class PerSongSpectrumStore
             ? key[LocalPrefix.Length..]
             : "";
 
-    /// <summary>这条配置对应的文件还在不在。</summary>
+    /// <summary>这条配置对应的文件还在不在。在线歌（netease:）没有本地文件，不算"失效"。</summary>
     public static bool IsMissing(string? key)
     {
+        if (key == null) return true;
+        if (key.StartsWith("netease:", StringComparison.OrdinalIgnoreCase)) return false;
         var path = PathForKey(key);
         if (path.Length == 0) return true;
         try { return !File.Exists(path); } catch { return true; }
@@ -122,9 +124,11 @@ public static class PerSongSpectrumStore
     public static PerSongSpectrum? Get(string? key) =>
         key != null && Entries.TryGetValue(key, out var entry) ? entry : null;
 
-    /// <summary>这首歌的单独配置；在线歌（<c>netease:</c>）永远返回 null —— 这个功能不做在线曲。</summary>
-    public static PerSongSpectrum? Get(Song? song) =>
-        song != null && song.Source == SongSource.Local ? Get(song.Key) : null;
+    /// <summary>这首歌的单独配置。键就是 <see cref="Song.Key"/> ——
+    /// 本地是 <c>local:路径</c>，在线是 <c>netease:ID</c>，两边都认。
+    /// （以前这里把在线歌一律判成 null，于是界面上给它打开开关、写进文件，下次读又是关的，
+    /// 表现就是"点了没反应"。）</summary>
+    public static PerSongSpectrum? Get(Song? song) => song != null ? Get(song.Key) : null;
 
     public static bool Has(Song? song) => Get(song) != null;
 
@@ -156,7 +160,7 @@ public static class PerSongSpectrumStore
 
     public static void Remove(Song? song)
     {
-        if (song == null || song.Source != SongSource.Local) return;
+        if (song == null) return;
         Entries.Remove(song.Key);
     }
 

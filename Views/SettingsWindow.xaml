@@ -94,6 +94,13 @@
                             <controls:DragOnlySlider x:Name="sldVp" Style="{StaticResource ThinSlider}" Minimum="0.4" Maximum="4.0" Value="1.6" Margin="0,8,0,0" />
                         </StackPanel>
                         <Border Height="1" Background="{DynamicResource HairlineBrush}" />
+                        <Grid Margin="0,12">
+                            <StackPanel>
+                                <TextBlock Text="字幕透视翻转" FontSize="13" />
+                            </StackPanel>
+                            <CheckBox x:Name="chkMirror" Style="{StaticResource Switch}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                        </Grid>
+                        <Border Height="1" Background="{DynamicResource HairlineBrush}" />
                         <StackPanel Margin="0,12">
                             <Grid>
                                 <TextBlock Text="显示歌词行数" FontSize="13" />

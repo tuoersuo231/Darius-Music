@@ -16,6 +16,9 @@ public enum HotkeyAction
     Previous,
     /// <summary>背景色在「实色 / 全透明」之间切换。没有默认按键（用户自己设）。</summary>
     TransparentBg,
+    /// <summary>清除界面：只留背景色 / 背景图 / 频谱，播放页连 UI 一起清掉但字幕保留。
+    /// 没有默认按键，功能默认关闭（用户自己设键后再按）。</summary>
+    CleanUi,
 }
 
 /// <summary>
