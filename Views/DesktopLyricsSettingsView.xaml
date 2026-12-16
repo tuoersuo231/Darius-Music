@@ -1,11 +1,8 @@
-<Window x:Class="CurrentLyrics.Views.SettingsWindow"
+﻿<UserControl x:Class="CurrentLyrics.Views.DesktopLyricsSettingsView"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:CurrentLyrics.Controls"
-        Icon="/Assets/app.png"
-        Title="桌面歌词设置" Height="820" Width="620"
-        WindowStartupLocation="CenterScreen"
-        Background="{DynamicResource WindowWashBrush}"
+        Background="Transparent"
         FontFamily="{StaticResource UiFont}"
         Foreground="{DynamicResource TextBrush}">
     <Grid>
@@ -27,7 +24,7 @@
 
 
 
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <Grid>
                         <StackPanel>
                             <TextBlock Text="开启桌面歌词" Style="{StaticResource H2}" />
@@ -37,7 +34,7 @@
                 </Border>
 
                 <TextBlock Text="显示样式" Style="{StaticResource SectionLabel}" />
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <StackPanel Margin="0,12">
                             <Grid>
@@ -147,7 +144,7 @@
                 </Border>
 
                 <TextBlock Text="动画与辉光" Style="{StaticResource SectionLabel}" />
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <Grid Margin="0,12">
                             <StackPanel>
@@ -191,7 +188,7 @@
                 </Border>
 
                 <TextBlock Text="窗口位置" Style="{StaticResource SectionLabel}" />
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <StackPanel Margin="0,12">
                             <Grid>
@@ -210,7 +207,7 @@
                 </Border>
 
                 <TextBlock Text="歌词同步" Style="{StaticResource SectionLabel}" />
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <Grid>
                             <TextBlock Text="歌词偏移" FontSize="13" />
@@ -225,7 +222,7 @@
                     </StackPanel>
                 </Border>
 
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <Grid>
                             <TextBlock Text="本歌曲偏移" FontSize="13" />
@@ -241,7 +238,7 @@
                 </Border>
 
                 <TextBlock Text="桌面融合" Style="{StaticResource SectionLabel}" />
-                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+                <Border Background="Transparent" CornerRadius="14" Padding="18,6" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
                     <StackPanel>
                         <StackPanel Margin="0,12">
                             <TextBlock Text="歌词字体" FontSize="13" />
@@ -270,11 +267,11 @@
             </StackPanel>
         </ScrollViewer>
 
-        <Border Grid.Row="2" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,1,0,0" Padding="22,14">
+        <Border Grid.Row="2" Background="Transparent" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,1,0,0" Padding="22,14">
             <Grid>
                 <Button Content="恢复默认" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="OnReset" />
                 <Button Content="完成" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Width="96" Click="OnDone" />
             </Grid>
         </Border>
     </Grid>
-</Window>
+</UserControl>

@@ -19,8 +19,11 @@ namespace CurrentLyrics.Views;
 /// 全局 → 单独频谱设置（当前播放 + 歌单）→ 歌单内歌曲 → 单曲设置。
 /// 全局页和单曲页用的是**同一个** <see cref="SpectrumSettingsPanel"/>，保证两边一模一样。
 /// </summary>
-public partial class SpectrumWindow : Window
+public partial class SpectrumSettingsView : UserControl
 {
+    /// <summary>Close/back requested by the page host's optional 完成 button.</summary>
+    public event Action? CloseRequested;
+
     /// <summary>页面栈里的一页：标题 + 一句说明 + 怎么把自己画出来。</summary>
     private sealed class Page
     {
@@ -46,7 +49,7 @@ public partial class SpectrumWindow : Window
 
     private int _renderToken;
 
-    public SpectrumWindow(Action onChanged, PlayerController? player = null)
+    public SpectrumSettingsView(Action onChanged, PlayerController? player = null)
     {
         _onChanged = onChanged;
         _player = player;
@@ -78,7 +81,7 @@ public partial class SpectrumWindow : Window
         // 「歌单 8 首，这里有 7 行」这种看着像没刷新的情况。
         if (_player != null) _player.PlaylistsChanged += OnPlaylistsChanged;
 
-        Closed += (_, _) =>
+        Unloaded += (_, _) =>
         {
             if (_player != null) _player.PlaylistsChanged -= OnPlaylistsChanged;
             _saveGlobal.Stop();
@@ -87,6 +90,11 @@ public partial class SpectrumWindow : Window
             try { PerSongSpectrumStore.Save(); } catch { }
         };
     }
+
+    /// <summary>Reveals the page-only 完成 button; the legacy window closes from its title bar.</summary>
+    internal void ShowPageCloseButton() => btnPageDone.Visibility = Visibility.Visible;
+
+    private void OnPageDone(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 
     /// <summary>只重画列表类的页；单曲页正在编辑参数，重画会把面板顶掉。</summary>
     private void OnPlaylistsChanged()
@@ -131,7 +139,6 @@ public partial class SpectrumWindow : Window
 
         txtTitle.Text = page.Title;
         txtSubtitle.Text = page.Subtitle;
-        Title = _stack.Count > 1 ? page.Title + " · 频谱设置" : "频谱设置";
         txtSubtitle.Visibility = string.IsNullOrWhiteSpace(page.Subtitle) ? Visibility.Collapsed : Visibility.Visible;
         btnBack.Visibility = _stack.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
 

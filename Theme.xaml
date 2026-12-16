@@ -1,5 +1,7 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:glass="clr-namespace:CurrentLyrics.Services"
+                    xmlns:ctl="clr-namespace:CurrentLyrics.Controls">
 
     <!-- Palette follows CurrentMusic's dark tier ladder (page 6 / card 15 / block 21 / inset 27 in
          HCT tone, see ui/theme/AppearanceColors.kt) restated as one blue-tinted neutral ramp. -->
@@ -22,6 +24,31 @@
     <SolidColorBrush x:Key="AccentSoftBrush" Color="#1C2B49" />
     <SolidColorBrush x:Key="AccentHiBrush" Color="#7AA6FF" />
     <Color x:Key="AccentColor">#4C8DFF</Color>
+
+    <!-- Glass-mode resources. The defaults are the normal (old) look; Palette.Apply replaces
+         them when GlassUi is on. Kept as separate keys so the legacy UI is byte-for-byte the same. -->
+    <SolidColorBrush x:Key="TransparentButtonBrush" Color="#00FFFFFF" />
+    <SolidColorBrush x:Key="TransparentButtonBorderBrush" Color="#00FFFFFF" />
+    <SolidColorBrush x:Key="ConfigPageScrimBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="ButtonFaceBrush" Color="#191C24" />
+    <SolidColorBrush x:Key="ButtonHoverBrush" Color="#22252F" />
+    <SolidColorBrush x:Key="ButtonPressedBrush" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="ButtonBorderBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="ButtonSheenBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="ButtonSheenHoverBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="ButtonRimBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="IconButtonFaceBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="IconButtonFaceHoverBrush" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="IconButtonBorderBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="PlayButtonFaceBrush" Color="#F4F6FA" />
+    <SolidColorBrush x:Key="PlayButtonHoverBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="PlayButtonPressedBrush" Color="#DDE3EC" />
+    <SolidColorBrush x:Key="PlayButtonHoverForegroundBrush" Color="#0A0C10" />
+    <SolidColorBrush x:Key="SwitchTrackBrush" Color="#22252F" />
+    <SolidColorBrush x:Key="MenuTintBrush" Color="#FF191C24" />
+    <SolidColorBrush x:Key="GlassDialogCardBrush" Color="#F2161C27" />
+    <SolidColorBrush x:Key="MenuBackdropBrush" Color="#00000000" />
+    <BlurEffect x:Key="MenuBackdropEffect" Radius="0" RenderingBias="Performance" />
 
     <LinearGradientBrush x:Key="AccentGradientBrush" StartPoint="0,0" EndPoint="1,1">
         <GradientStop Color="#5C97FF" Offset="0" />
@@ -87,8 +114,8 @@
     <!-- Buttons -->
     <Style x:Key="GhostButton" TargetType="Button">
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-        <Setter Property="Background" Value="{DynamicResource SurfaceRaisedBrush}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource HairlineBrush}" />
+        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorderBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="FontSize" Value="13" />
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
@@ -98,18 +125,26 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10" Padding="{TemplateBinding Padding}">
-                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
-                    </Border>
+                    <Grid>
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10" />
+                        <ctl:GlassRefractionLayer x:Name="liquid" CornerRadius="10" Visibility="Collapsed" />
+                        <!-- Transparent wrapper reproduces the old Border's border+padding geometry, so
+                             turning glass on/off does not change a button's size by the 1px border. -->
+                        <Border Background="Transparent" BorderBrush="Transparent"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}" IsHitTestVisible="False">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource InsetBrush}" />
-                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource HairlineBrush}" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}" />
+                            <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource ButtonBorderBrush}" />
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource RowHoverBrush}" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonPressedBrush}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.4" />
@@ -128,13 +163,16 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="bd" Background="{DynamicResource AccentGradientBrush}" CornerRadius="10"
-                            Padding="{TemplateBinding Padding}">
-                        <Border.Effect>
-                            <DropShadowEffect Color="#3F7BF0" BlurRadius="20" ShadowDepth="0" Opacity="0.45" />
-                        </Border.Effect>
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    <Grid>
+                        <Border x:Name="bd" Background="{DynamicResource AccentGradientBrush}" CornerRadius="10">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#3F7BF0" BlurRadius="20" ShadowDepth="0" Opacity="0.45" />
+                            </Border.Effect>
+                        </Border>
+                        <ctl:GlassRefractionLayer x:Name="liquid" CornerRadius="10" Visibility="Collapsed" />
+                        <ContentPresenter Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="bd" Property="Background" Value="{StaticResource AccentGradientHotBrush}" />
@@ -155,22 +193,24 @@
     <Style x:Key="IconButton" TargetType="Button">
         <Setter Property="Width" Value="34" />
         <Setter Property="Height" Value="34" />
-        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Background" Value="{DynamicResource IconButtonFaceBrush}" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="FontSize" Value="14" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="17">
+                    <Grid>
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="17" />
+                        <ctl:GlassRefractionLayer x:Name="liquid" CornerRadius="17" Visibility="Collapsed" />
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource RowHoverBrush}" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource IconButtonFaceHoverBrush}" />
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource InsetBrush}" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.35" />
@@ -184,24 +224,28 @@
     <Style x:Key="PlayButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
         <Setter Property="Width" Value="40" />
         <Setter Property="Height" Value="40" />
-        <Setter Property="Background" Value="#F4F6FA" />
+        <Setter Property="Background" Value="{DynamicResource PlayButtonFaceBrush}" />
         <Setter Property="Foreground" Value="#0A0C10" />
         <Setter Property="FontSize" Value="15" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="20">
-                        <Border.Effect>
-                            <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="2" Opacity="0.5" />
-                        </Border.Effect>
+                    <Grid>
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="20">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="2" Opacity="0.5" />
+                            </Border.Effect>
+                        </Border>
+                        <ctl:GlassRefractionLayer x:Name="liquid" CornerRadius="20" Visibility="Collapsed" />
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="White" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource PlayButtonHoverBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource PlayButtonHoverForegroundBrush}" />
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="bd" Property="Background" Value="#DDE3EC" />
+                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource PlayButtonPressedBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -222,9 +266,11 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="7">
+                    <Grid>
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="7" />
+                        <ctl:GlassRefractionLayer x:Name="liquid" CornerRadius="7" Visibility="Collapsed" />
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="bd" Property="Background" Value="#332029" />
@@ -300,7 +346,7 @@
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
                     <StackPanel Orientation="Horizontal">
-                        <Border x:Name="track" Width="40" Height="22" CornerRadius="11" Background="{DynamicResource InsetBrush}">
+                        <Border x:Name="track" Width="40" Height="22" CornerRadius="11" Background="{DynamicResource SwitchTrackBrush}">
                             <Ellipse x:Name="knob" Width="18" Height="18" Fill="#FFFFFF" HorizontalAlignment="Left" Margin="2,0,0,0">
                                 <Ellipse.Effect>
                                     <DropShadowEffect Color="#000000" BlurRadius="4" ShadowDepth="1" Opacity="0.45" />
@@ -458,16 +504,27 @@
         <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Padding" Value="4" />
         <Setter Property="HasDropShadow" Value="True" />
+        <Setter Property="glass:GlassMenuProps.Backdrop" Value="{DynamicResource MenuBackdropBrush}" />
+        <Setter Property="glass:GlassMenuProps.Tint" Value="{DynamicResource MenuTintBrush}" />
+        <Setter Property="glass:GlassMenuProps.BackdropEffect" Value="{DynamicResource MenuBackdropEffect}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Border Background="{DynamicResource PopupBrush}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="10" Padding="{TemplateBinding Padding}"
-                            SnapsToDevicePixels="True">
-                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
-                    </Border>
+                    <Grid>
+                        <!-- Glass mode swaps MenuBackdropBrush to a live VisualBrush of the main
+                             window content just behind the menu; normal mode leaves it transparent. -->
+                        <Border x:Name="backdrop" CornerRadius="10"
+                                Background="{Binding Path=(glass:GlassMenuProps.Backdrop), RelativeSource={RelativeSource TemplatedParent}}"
+                                Effect="{Binding Path=(glass:GlassMenuProps.BackdropEffect), RelativeSource={RelativeSource TemplatedParent}}"
+                                SnapsToDevicePixels="True" />
+                        <Border x:Name="plate" Background="{Binding Path=(glass:GlassMenuProps.Tint), RelativeSource={RelativeSource TemplatedParent}}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="10" Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                        </Border>
+                    </Grid>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

@@ -28,6 +28,19 @@ public partial class MainWindow : Window
     /// <summary>Last online keyword, kept while the box is cleared for local filtering.</summary>
     private string _savedOnlineKeyword = "";
 
+    /// <summary>The five settings surfaces that live on the right in GlassUi mode.</summary>
+    private enum ConfigPageKind { Appearance, Spectrum, DesktopLyrics, Download, Hotkeys }
+
+    private UserControl? _configView;
+    private ConfigPageKind? _configPage;
+    private bool _configHotkeysOwned;
+    /// <summary>设置页转场代号：打开/关闭/打断各加一，旧动画回调看到代号变了就作废。</summary>
+    private int _configAnimGen;
+    /// <summary>设置页已经逻辑关闭，但视觉上还留给「主页 → 播放页」那层一起淡出。</summary>
+    private bool _configDeferredForPlayer;
+    private TaskCompletionSource<bool>? _modalCompletion;
+    private TaskCompletionSource<Playlist?>? _pickerCompletion;
+
     /// <summary>上次看到的「字幕透视翻转」，只在它变化时触发桌面歌词的翻转动画。</summary>
     private bool _lastLyricMirror;
 
@@ -46,12 +59,12 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DARIUS_DATA_DIR")))
             Title = "Darius Music · 测试环境";
 
-        // 背景色=透明 → 真的能看见下层应用。只有一个可靠做法：窗口必须是「分层窗口」
-        // （AllowsTransparency），DWM 才会保留每像素 alpha；普通窗口 + accent 模糊在本机实测
-        // 客户区仍是黑的。分层窗口要求 WindowStyle=None，所以这里自己补拖拽和窗口按钮。
-        _glassMode = Services.Palette.SurfaceAlpha(
+        // 旧版「背景色=透明」才需要分层窗口。新的应用内玻璃界面（GlassUi）明确不采样桌面、
+        // 不做窗口级透明，主窗口始终是普通窗口；背景封面只在程序自己的窗口内显示。
+        _glassMode = !_settings.GlassUi && Services.Palette.SurfaceAlpha(
             Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface)) < 0xFF;
         if (_glassMode) EnterGlassMode();
+        else EnableFramelessWindow();
 
         _player.StateChanged += OnStateChanged;
         // 空格 = 播放/暂停。走窗口自己的 PreviewKeyDown，所以只有本程序在前台时才生效，
@@ -224,6 +237,7 @@ public partial class MainWindow : Window
         btnPlayAll.IsEnabled = false;
         ApplySpectrumLayer();
         ApplyAppearance();
+        AttachGlassMenus();
 
         if (_settings.Enabled)
         {
@@ -251,6 +265,21 @@ public partial class MainWindow : Window
         catch { }
         // 上次听着的那首歌：同一套界面里把歌、歌单、进度条放回原位，不弹任何窗口。
         TryRestoreLastSession();
+
+        // Preview/QA hook: DARIUS_DEBUG_CONFIG_PAGE=download|appearance|spectrum|lyrics|hotkeys
+        // opens a right-side config page right after startup so it can be screenshotted.
+        var debugPage = Environment.GetEnvironmentVariable("DARIUS_DEBUG_CONFIG_PAGE");
+        if (!string.IsNullOrWhiteSpace(debugPage))
+        {
+            switch (debugPage.Trim().ToLowerInvariant())
+            {
+                case "appearance": OpenConfigPage(ConfigPageKind.Appearance); break;
+                case "spectrum": OpenConfigPage(ConfigPageKind.Spectrum); break;
+                case "lyrics": OpenConfigPage(ConfigPageKind.DesktopLyrics); break;
+                case "download": OpenConfigPage(ConfigPageKind.Download); break;
+                case "hotkeys": OpenConfigPage(ConfigPageKind.Hotkeys); break;
+            }
+        }
     }
 
     /// <summary>
@@ -296,8 +325,34 @@ public partial class MainWindow : Window
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
         var key = HotkeyText.NormalizeKey(e);
+        // The in-app prompt owns Enter/Escape while it is up; all other keys go to its text box.
+        if (modalLayer.Visibility == Visibility.Visible)
+        {
+            if (key == Key.Enter)
+            {
+                OnModalOk(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
+            else if (key == Key.Escape)
+            {
+                OnModalCancel(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
+            return;
+        }
+        if (pickerLayer.Visibility == Visibility.Visible)
+        {
+            if (key == Key.Escape)
+            {
+                OnPickerCancel(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
+            return;
+        }
         // Diagnostics only: every legal chord is global now, so nothing here can consume a key.
         _hotkeys.NoteLocalKey(key, System.Windows.Input.Keyboard.Modifiers);
+        // On a config page F11 must reach the Hotkey page's recorder instead of maximizing the window.
+        if (configHost.Visibility == Visibility.Visible) return;
         // F11：最大化 / 还原。透明背景的玻璃窗口没有系统标题栏（也就没有还原按钮），拖最大化窗口
         // 也不起作用，所以给一个键盘出口。只在窗口自己在前台时管，不抢别的程序的 F11。
         if (key == System.Windows.Input.Key.F11 &&
@@ -306,6 +361,62 @@ public partial class MainWindow : Window
             WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
             e.Handled = true;
         }
+    }
+
+    /// <summary>
+    /// Gives the main-window context menus a live, blurred copy of the content actually behind them.
+    /// The menu itself is a WPF Popup (a separate HWND), so a semi-transparent fill would show the
+    /// desktop instead of the app; a VisualBrush crop of the main visual is the reliable live source.
+    /// </summary>
+    private void AttachGlassMenus()
+    {
+        if (!_settings.GlassUi) return;
+        var menus = new[]
+        {
+            btnLocal.ContextMenu, btnOnline.ContextMenu, lstPlaylists.ContextMenu, lstSongs.ContextMenu,
+        };
+        foreach (var menu in menus)
+        {
+            if (menu == null) continue;
+            menu.Opened += OnGlassContextMenuOpened;
+        }
+    }
+
+    private void OnGlassContextMenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (!_settings.GlassUi || sender is not ContextMenu menu) return;
+        // Waits for the menu to be measured; then the crop matches the menu's real size.
+        menu.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, new Action(() =>
+        {
+            if (!menu.IsOpen || menu.ActualWidth < 8 || menu.ActualHeight < 8) return;
+            try
+            {
+                var screen = menu.PointToScreen(new Point(0, 0));
+                var origin = rootGrid.PointFromScreen(screen);
+                double w = menu.ActualWidth, h = menu.ActualHeight;
+                var brush = new VisualBrush(rootGrid)
+                {
+                    Stretch = Stretch.Fill,
+                    ViewboxUnits = BrushMappingMode.Absolute,
+                    Viewbox = new Rect(origin.X, origin.Y, w, h),
+                    ViewportUnits = BrushMappingMode.Absolute,
+                    Viewport = new Rect(0, 0, w, h),
+                };
+                var tint = new SolidColorBrush(Color.FromArgb(0x99, 0x0B, 0x12, 0x1E));
+                var blur = new System.Windows.Media.Effects.BlurEffect
+                {
+                    Radius = 18,
+                    RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance,
+                };
+                // The Popup's template lives in a namescope where DynamicResource lookup does not
+                // reliably reach the ContextMenu, so hand the brushes over through attached
+                // properties bound by the template.
+                GlassMenuProps.SetBackdrop(menu, brush);
+                GlassMenuProps.SetTint(menu, tint);
+                GlassMenuProps.SetBackdropEffect(menu, blur);
+            }
+            catch { }
+        }));
     }
 
     /// <summary>Pushes the five bindings from settings into the registrar. Returns the actions whose
@@ -339,6 +450,11 @@ public partial class MainWindow : Window
         if (Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase) return;
         if (Keyboard.FocusedElement is System.Windows.Controls.PasswordBox) return;
         if (Keyboard.FocusedElement is System.Windows.Controls.ComboBox) return;
+        // Do not play/pause while a settings page or modal is open: in the Hotkey page Space can
+        // be the next chord the user is recording, and elsewhere Space should activate the control.
+        if (configHost.Visibility == Visibility.Visible) return;
+        if (modalLayer.Visibility == Visibility.Visible) return;
+        if (pickerLayer.Visibility == Visibility.Visible) return;
         e.Handled = true;
         _player.Toggle();
     }
@@ -493,6 +609,55 @@ public partial class MainWindow : Window
 
     /// <summary>Layered-window mode, used when 背景色=透明. Borderless (WPF requires it), resizable
     /// through WindowChrome, with a hand-rolled drag strip and window buttons.</summary>
+    /// <summary>
+    /// Normal (non-transparent) window without the native Windows title bar. WindowChrome keeps
+    /// edge resizing; the top 46px still drags unless it lands on a clickable control.
+    /// </summary>
+    private void EnableFramelessWindow()
+    {
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.CanResize;
+        System.Windows.Shell.WindowChrome.SetWindowChrome(this, new System.Windows.Shell.WindowChrome
+        {
+            CaptionHeight = 0,
+            ResizeBorderThickness = new Thickness(7),
+            GlassFrameThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(0),
+            UseAeroCaptionButtons = false,
+        });
+
+        PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState != MouseButtonState.Pressed) return;
+            if (e.GetPosition(this).Y > 46) return;
+            if (e.OriginalSource is DependencyObject source && HasClickableAncestor(source)) return;
+            if (e.ClickCount == 2)
+            {
+                WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                return;
+            }
+            try { DragMove(); } catch { }
+        };
+
+        if (Content is Grid root)
+        {
+            var buttons = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 6, 10, 0),
+            };
+            buttons.Children.Add(WindowButton("—", () => WindowState = WindowState.Minimized));
+            buttons.Children.Add(WindowButton("✕", Close));
+            Grid.SetColumnSpan(buttons, 2);
+            Panel.SetZIndex(buttons, 200);
+            root.Children.Add(buttons);
+            _glassButtons = buttons;
+            ApplyCleanUiVisibility();
+        }
+    }
+
     private void EnterGlassMode()
     {
         WindowStyle = WindowStyle.None;
@@ -538,6 +703,7 @@ public partial class MainWindow : Window
                 WindowState = WindowState.Minimized;
             }));
             buttons.Children.Add(WindowButton("✕", Close));
+            Grid.SetColumnSpan(buttons, 2);
             Panel.SetZIndex(buttons, 200);
             root.Children.Add(buttons);
             _glassButtons = buttons;
@@ -577,10 +743,35 @@ public partial class MainWindow : Window
 
     public bool DebugGlassMode => _glassMode;
 
+    /// <summary>Used by control-level hover glass to find the live window backdrop.</summary>
+    internal bool IsInAppGlassMode => _settings.GlassUi;
+    internal FrameworkElement GlassRootVisual => rootGrid;
+
+    /// <summary>QA: opens the song context menu at a fixed spot so its glass backdrop can be rendered.</summary>
+    internal ContextMenu? DebugSongMenu => lstSongs.ContextMenu;
+
+    internal void DebugOpenSongMenu(double x = 520, double y = 140)
+    {
+        if (lstSongs.ContextMenu is not { } menu) return;
+        if (lstSongs.SelectedItem == null && lstSongs.Items.Count > 0) lstSongs.SelectedItem = lstSongs.Items[0];
+        if (lstSongs.SelectedItem is Song song)
+        {
+            miDownload.Visibility = song.Source == SongSource.Netease ? Visibility.Visible : Visibility.Collapsed;
+            miSaveAs.Visibility = Visibility.Visible;
+            miAddPlaylist.Visibility = Visibility.Visible;
+        }
+        menu.PlacementTarget = lstSongs;
+        menu.Placement = PlacementMode.Relative;
+        menu.HorizontalOffset = x;
+        menu.VerticalOffset = y;
+        menu.IsOpen = true;
+    }
+
     private HotkeyWindow? _hotkeyWindow;
 
     private void OnOpenHotkeysClick(object sender, RoutedEventArgs e)
     {
+        if (TryOpenConfigPage(ConfigPageKind.Hotkeys)) return;
         if (_hotkeyWindow is { IsVisible: true })
         {
             _hotkeyWindow.Activate();
@@ -640,11 +831,22 @@ public partial class MainWindow : Window
         });
     }
 
-    private void OnNewPlaylistClick(object sender, RoutedEventArgs e)
+    private async void OnNewPlaylistClick(object sender, RoutedEventArgs e)
     {
-        var prompt = new PromptWindow("新建歌单", "新建歌单", "之后可以右键歌单重命名、换封面") { Owner = this };
-        if (prompt.ShowDialog() != true) return;
-        var playlist = _player.CreatePlaylist(prompt.Value);
+        CloseConfigPage();
+        string? name;
+        if (_settings.GlassUi)
+        {
+            name = await ShowPromptAsync("新建歌单", "新建歌单", "之后可以右键歌单重命名、换封面");
+        }
+        else
+        {
+            var prompt = new PromptWindow("新建歌单", "新建歌单", "之后可以右键歌单重命名、换封面") { Owner = this };
+            if (prompt.ShowDialog() != true) return;
+            name = prompt.Value;
+        }
+        if (name == null) return;
+        var playlist = _player.CreatePlaylist(name);
         RefreshPlaylists();
         lstPlaylists.SelectedItem = playlist;
     }
@@ -774,6 +976,7 @@ public partial class MainWindow : Window
     /// <summary>Every path that opens a playlist goes through here, so the QA counter sees them all.</summary>
     private async Task OpenPlaylistAsync(Playlist playlist)
     {
+        CloseConfigPage();
         _playlistOpens++;
         await _player.ShowPlaylistAsync(playlist);
         // The row's "N 首" comes from a computed property; rebinding the row here keeps the sidebar
@@ -823,12 +1026,22 @@ public partial class MainWindow : Window
         txtViewSub.Text = $"已添加 {added} 首到「{playlist.Name}」" + (created ? "（新建）" : "");
     }
 
-    private void OnPlaylistRename(object sender, RoutedEventArgs e)
+    private async void OnPlaylistRename(object sender, RoutedEventArgs e)
     {
         if (lstPlaylists.SelectedItem is not Playlist playlist) return;
-        var prompt = new PromptWindow("重命名歌单", playlist.Name) { Owner = this };
-        if (prompt.ShowDialog() != true) return;
-        _player.RenamePlaylist(playlist, prompt.Value);
+        string? name;
+        if (_settings.GlassUi)
+        {
+            name = await ShowPromptAsync("重命名歌单", playlist.Name);
+        }
+        else
+        {
+            var prompt = new PromptWindow("重命名歌单", playlist.Name) { Owner = this };
+            if (prompt.ShowDialog() != true) return;
+            name = prompt.Value;
+        }
+        if (name == null) return;
+        _player.RenamePlaylist(playlist, name);
         RefreshPlaylists();
     }
 
@@ -975,12 +1188,20 @@ public partial class MainWindow : Window
         Playlist? target = null;
         if (_player.Playlists.Count > 0)
         {
-            var picker = new PlaylistPickerWindow(song.DisplayTitle, _player.Playlists) { Owner = this };
-            DebugLastPicker = picker;
-            bool accepted = picker.ShowDialog() == true;
-            DebugLastPicker = null;
-            if (!accepted) return;
-            target = picker.Selected;
+            if (_settings.GlassUi)
+            {
+                target = await ShowPlaylistPickerAsync(song.DisplayTitle);
+                if (target == null) return;
+            }
+            else
+            {
+                var picker = new PlaylistPickerWindow(song.DisplayTitle, _player.Playlists) { Owner = this };
+                DebugLastPicker = picker;
+                bool accepted = picker.ShowDialog() == true;
+                DebugLastPicker = null;
+                if (!accepted) return;
+                target = picker.Selected;
+            }
         }
         await AddSelectedToPlaylistAsync(target);
     }
@@ -1837,6 +2058,7 @@ public partial class MainWindow : Window
             }
             _wasOnlineView = _player.IsOnlineView;
             _libraryActive = libraryActive;
+            UpdateConfigNav();
             btnPlayAll.IsEnabled = _player.Songs.Count > 0;
             ApplyFilter();
             emptyState.Visibility = _player.Songs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -2022,6 +2244,7 @@ public partial class MainWindow : Window
 
     private async Task EnterOnlineViewAsync()
     {
+        CloseConfigPage();
         if (_player.IsOnlineView)
         {
             txtSearch.Focus();
@@ -2052,17 +2275,25 @@ public partial class MainWindow : Window
 
     /// <summary>Pastable NetEase session cookie — the same one the web player uses. Without it the
     /// search still works anonymously, but lossless and VIP-only tracks stay unavailable.</summary>
-    private void OnNeteaseCookieClick(object sender, RoutedEventArgs e)
+    private async void OnNeteaseCookieClick(object sender, RoutedEventArgs e)
     {
-        var prompt = new PromptWindow("网易云 Cookie",
-            _settings.NeteaseCookie ?? "",
-            "浏览器登录 music.163.com 后打开开发者工具 → 网络 → 任意请求的 Cookie，整段粘贴到这里（要含 MUSIC_U）。留空即匿名。")
-        { Owner = this };
-        if (prompt.ShowDialog() != true) return;
-        _settings.NeteaseCookie = prompt.Value;
+        const string hint = "浏览器登录 music.163.com 后打开开发者工具 → 网络 → 任意请求的 Cookie，整段粘贴到这里（要含 MUSIC_U）。留空即匿名。";
+        string? value;
+        if (_settings.GlassUi)
+        {
+            value = await ShowPromptAsync("网易云 Cookie", _settings.NeteaseCookie ?? "", hint);
+        }
+        else
+        {
+            var prompt = new PromptWindow("网易云 Cookie", _settings.NeteaseCookie ?? "", hint) { Owner = this };
+            if (prompt.ShowDialog() != true) return;
+            value = prompt.Value;
+        }
+        if (value == null) return;
+        _settings.NeteaseCookie = value;
         SettingsStore.Save(_settings);
         ApplyNeteaseSettings();
-        _player.SetNotice(prompt.Value.Length == 0 ? "已切换为匿名访问" : "已填入 Cookie，重新播放一次即可生效");
+        _player.SetNotice(value.Length == 0 ? "已切换为匿名访问" : "已填入 Cookie，重新播放一次即可生效");
         if (_player.IsOnlineView) _ = _player.ShowOnlineSearchAsync(txtSearch.Text);
     }
 
@@ -2183,11 +2414,16 @@ public partial class MainWindow : Window
     }
 
     // ---------- account ----------
-    private async void OnLocalClick(object sender, RoutedEventArgs e) => await _player.ShowLibraryAsync();
+    private async void OnLocalClick(object sender, RoutedEventArgs e)
+    {
+        CloseConfigPage();
+        await _player.ShowLibraryAsync();
+    }
 
     /// <summary>Picks audio files (sound files only) and adds them to the library list.</summary>
     private async void OnAddFilesClick(object sender, RoutedEventArgs e)
     {
+        CloseConfigPage();
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
             Title = "选择音频文件",
@@ -2201,6 +2437,7 @@ public partial class MainWindow : Window
 
     private async void OnPickFolderClick(object sender, RoutedEventArgs e)
     {
+        CloseConfigPage();
         var folder = FolderPicker.Pick("选择音乐文件夹（同名 .lrc 会自动识别）", _settings.MusicFolder);
         if (string.IsNullOrEmpty(folder)) return;
         _settings.LibraryFiles.Clear();
@@ -2490,6 +2727,14 @@ public partial class MainWindow : Window
     /// while it is open (that is how you reach the portrait form by dragging).</summary>
     private void OpenNowPlaying()
     {
+        // 设置页 → 播放页：活动中的设置页不先硬关，留给下面 libraryLayer 的整层淡出带下去，
+        // 读起来和「主页 → 播放页」同一套转场；逻辑状态在这里先收好，转场结束后再清控件。
+        if (playerPage.Visibility == Visibility.Visible && !_pageClosing)
+            CloseConfigPageImmediate();
+        else if (_configPage != null && configHost.Visibility == Visibility.Visible)
+            DetachConfigPageForPlayer();
+        else
+            CloseConfigPageImmediate();
         try
         {
             if (_nowPlayingView == null)
@@ -2559,6 +2804,8 @@ public partial class MainWindow : Window
             if (gen != _pageAnimGen) return;
             sidebarLayer.Visibility = Visibility.Collapsed;
             libraryLayer.Visibility = Visibility.Collapsed;
+            // 设置页的控件跟着这一层淡完了，收起并恢复主页的可见状态，回来时不会又冒出设置页。
+            FinishDeferredConfigPage();
             sidebarLayer.BeginAnimation(UIElement.OpacityProperty, null);
             libraryLayer.BeginAnimation(UIElement.OpacityProperty, null);
             sidebarLayer.Opacity = 1;
@@ -2589,6 +2836,8 @@ public partial class MainWindow : Window
     {
         if (playerPage.Visibility != Visibility.Visible || _pageClosing) return;
         _pageClosing = true;
+        // 如果入场淡出还没把设置页的控件清掉，现在先清好，下面要让主页重新淡进来。
+        FinishDeferredConfigPage();
         int gen = ++_pageAnimGen;
 
         // 尺寸先恢复：必须在播放页还盖满窗口时做，否则用户会看到列表页被"挤"一下。
@@ -2631,6 +2880,7 @@ public partial class MainWindow : Window
     private void FinishClose()
     {
         _pageAnimating = false;
+        FinishDeferredConfigPage();
         sidebarLayer.BeginAnimation(UIElement.OpacityProperty, null);
         libraryLayer.BeginAnimation(UIElement.OpacityProperty, null);
         sidebarLayer.Opacity = 1;
@@ -2664,6 +2914,37 @@ public partial class MainWindow : Window
 
     /// <summary>QA: open/close the in-window page without simulating input. 转场直接跳到终点，
     /// 截图不会抓到半透明的一帧。</summary>
+    /// <summary>QA: start the home → settings transition and let the caller sample mid-flight.</summary>
+    internal void DebugOpenConfigPageAnimated() =>
+        OpenConfigPage(ConfigPageKind.Appearance, animateFromHome: true);
+
+    /// <summary>QA: start the settings → home transition and let the caller sample mid-flight.</summary>
+    internal void DebugCloseConfigPageAnimated() => CloseConfigPage();
+
+    /// <summary>QA: start the settings → player transition without snapping to its end.</summary>
+    internal void DebugOpenPlayerPageAnimated() => OpenNowPlaying();
+
+    /// <summary>QA: transition state snapshot so mid-flight opacity / visibility can be asserted.</summary>
+    internal string DebugConfigTransitionState() =>
+        $"configHost.vis={configHost.Visibility} op={configHost.Opacity:0.00} y={EnsureLift(configHost).Y:0.0} kids={configHost.Children.Count} " +
+        $"page={_configPage} deferred={_configDeferredForPlayer} gen={_configAnimGen} " +
+        $"homeHeader={libraryHeader.Visibility}/{libraryHeader.Opacity:0.00} " +
+        $"homeContent={libraryContent.Visibility}/{libraryContent.Opacity:0.00} " +
+        $"sidebar={sidebarLayer.Visibility}/{sidebarLayer.Opacity:0.00} " +
+        $"library={libraryLayer.Visibility}/{libraryLayer.Opacity:0.00} " +
+        $"player={playerPage.Visibility} animating={_pageAnimating} closing={_pageClosing} pageGen={_pageAnimGen}";
+
+    /// <summary>QA: open the background colour picker on the already-open appearance page.</summary>
+    internal bool DebugShowSurfacePicker()
+    {
+        if (_configView is AppearanceSettingsView appearance)
+        {
+            appearance.DebugShowSurfacePicker();
+            return true;
+        }
+        return false;
+    }
+
     public void DebugOpenPlayerPage()
     {
         OpenNowPlaying();
@@ -2696,6 +2977,7 @@ public partial class MainWindow : Window
             sidebarLayer.Visibility = Visibility.Collapsed;
             libraryLayer.Visibility = Visibility.Collapsed;
             themeBackdrop.Visibility = Visibility.Collapsed;
+            FinishDeferredConfigPage();
         }
         else
         {
@@ -2826,6 +3108,11 @@ public partial class MainWindow : Window
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (modalLayer.Visibility == Visibility.Visible || pickerLayer.Visibility == Visibility.Visible)
+        {
+            base.OnKeyDown(e);
+            return;
+        }
         // 清除界面时 Esc 先用来恢复界面（否则一片空白窗口没法退出来）。
         if (e.Key == Key.Escape && _cleanUi)
         {
@@ -2838,6 +3125,13 @@ public partial class MainWindow : Window
         if (e.Key == Key.Escape && playerPage.Visibility == Visibility.Visible)
         {
             CloseNowPlaying();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && configHost.Visibility == Visibility.Visible)
+        {
+            // While recording a hotkey the Hotkey page handles Escape in its own PreviewKeyDown and
+            // marks it handled; this branch is for the normal page-level close.
+            CloseConfigPage();
             e.Handled = true;
         }
         base.OnKeyDown(e);
@@ -2854,7 +3148,552 @@ public partial class MainWindow : Window
 
     private void OnPlayerBarDoubleClick(object sender, MouseButtonEventArgs e) => OpenNowPlaying();
 
-    private void OnOpenSettingsClick(object sender, RoutedEventArgs e) => OpenSettings();
+    /// <summary>
+    /// In-app glass replacement for PromptWindow, used only when GlassUi is on. Returns the trimmed
+    /// text on 确定, or null on 取消/Escape.
+    /// </summary>
+    private async Task<string?> ShowPromptAsync(string title, string initial, string hint = "")
+    {
+        modalTitle.Text = title;
+        modalHint.Text = hint ?? "";
+        modalHint.Visibility = string.IsNullOrEmpty(hint) ? Visibility.Collapsed : Visibility.Visible;
+        modalInput.Text = initial ?? "";
+        sidebarLayer.IsEnabled = false;
+        libraryLayer.IsEnabled = false;
+        playerPage.IsEnabled = false;
+        modalLayer.Visibility = Visibility.Visible;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _modalCompletion = tcs;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            modalInput.Focus();
+            modalInput.SelectAll();
+        }), DispatcherPriority.Input);
+        bool accepted;
+        try { accepted = await tcs.Task; }
+        finally
+        {
+            modalLayer.Visibility = Visibility.Collapsed;
+            sidebarLayer.IsEnabled = true;
+            libraryLayer.IsEnabled = true;
+            playerPage.IsEnabled = true;
+            _modalCompletion = null;
+        }
+        return accepted ? modalInput.Text.Trim() : null;
+    }
+
+    private void OnModalOk(object sender, RoutedEventArgs e) => _modalCompletion?.TrySetResult(true);
+    private void OnModalCancel(object sender, RoutedEventArgs e) => _modalCompletion?.TrySetResult(false);
+
+    internal void DebugShowPrompt() => _ = ShowPromptAsync("新建歌单", "新建歌单", "之后可以右键歌单重命名、换封面");
+
+    /// <summary>In-app glass replacement for PlaylistPickerWindow when GlassUi is on.</summary>
+    private async Task<Playlist?> ShowPlaylistPickerAsync(string songTitle)
+    {
+        pickerTitle.Text = "添加到歌单";
+        pickerSong.Text = songTitle;
+        pickerRows.Children.Clear();
+        foreach (var playlist in _player.Playlists)
+        {
+            var name = new TextBlock { Text = playlist.Name, FontSize = 13 };
+            var sub = new TextBlock
+            {
+                Text = playlist.CountText,
+                FontSize = 11,
+                Margin = new Thickness(0, 3, 0, 0),
+                Foreground = (Brush)FindResource("TextFaintBrush"),
+            };
+            var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            stack.Children.Add(name);
+            stack.Children.Add(sub);
+            var button = new Button
+            {
+                Content = stack,
+                Style = (Style)FindResource("GhostButton"),
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(0, 0, 0, 8),
+                Padding = new Thickness(14, 10, 14, 10),
+            };
+            var chosen = playlist;
+            button.Click += (_, _) => _pickerCompletion?.TrySetResult(chosen);
+            pickerRows.Children.Add(button);
+        }
+
+        sidebarLayer.IsEnabled = false;
+        libraryLayer.IsEnabled = false;
+        playerPage.IsEnabled = false;
+        pickerLayer.Visibility = Visibility.Visible;
+        var tcs = new TaskCompletionSource<Playlist?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pickerCompletion = tcs;
+        Playlist? result;
+        try { result = await tcs.Task; }
+        finally
+        {
+            pickerLayer.Visibility = Visibility.Collapsed;
+            sidebarLayer.IsEnabled = true;
+            libraryLayer.IsEnabled = true;
+            playerPage.IsEnabled = true;
+            _pickerCompletion = null;
+        }
+        return result;
+    }
+
+    private void OnPickerCancel(object sender, RoutedEventArgs e) => _pickerCompletion?.TrySetResult(null);
+
+    internal void DebugShowPlaylistPicker() => _ = ShowPlaylistPickerAsync("バケモノの唄");
+
+    /// <summary>QA: route the real MouseEnter event to the button; the control's own hook does the rest.</summary>
+    internal bool DebugForceGlassHover(string contentContains)
+    {
+        var button = FindButtonByContent(this, contentContains);
+        if (button == null) return false;
+        try
+        {
+            // The real hover also raises IsMouseOver, which switches the play glyph to white for
+            // the clear glass. This synthetic event does not, so mirror that one property here so
+            // QA screenshots show what a real pointer will show.
+            if (button.Name is "btnPlay" or "btnPlayAll")
+                button.Foreground = (Brush)FindResource("PlayButtonHoverForegroundBrush");
+            button.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount)
+            {
+                RoutedEvent = Mouse.MouseEnterEvent,
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static Button? FindButtonByContent(DependencyObject root, string contentContains)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is Button button &&
+                (button.Name == contentContains ||
+                 (button.Content is string s && s.Contains(contentContains, StringComparison.Ordinal)) ||
+                 (button.Content is TextBlock tb && (tb.Text ?? "").Contains(contentContains, StringComparison.Ordinal))))
+                return button;
+            var found = FindButtonByContent(child, contentContains);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /// <summary>In GlassUi mode a config entry opens the right-hand page instead of a separate window.</summary>
+    private bool TryOpenConfigPage(ConfigPageKind kind)
+    {
+        // The right-side config page layout stays even after retiring the glass look.
+        bool configActive = _configPage != null && configHost.Visibility == Visibility.Visible;
+        if (configActive && _configPage == kind)
+        {
+            CloseConfigPage();
+            return true;
+        }
+        // 从主页第一次进入设置页走转场；设置页之间互相切换仍然立即换页。
+        OpenConfigPage(kind, animateFromHome: !configActive);
+        return true;
+    }
+
+    private void OpenConfigPage(ConfigPageKind kind, bool animateFromHome = false)
+    {
+        // Clear any old visual first; switching pages is still instant.
+        CloseConfigPageImmediate();
+        configHost.Visibility = Visibility.Visible;
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 1;
+        configHost.IsHitTestVisible = true;
+        var initialLift = EnsureLift(configHost);
+        initialLift.BeginAnimation(TranslateTransform.YProperty, null);
+        initialLift.Y = 0;
+
+        UserControl view;
+        switch (kind)
+        {
+            case ConfigPageKind.Appearance:
+            {
+                var page = new AppearanceSettingsView(_settings, ApplySettings, ApplyAppearance, ApplyThemeBackdrop);
+                page.CloseRequested += CloseConfigPage;
+                page.ShowPageCloseButton();
+                view = page;
+                break;
+            }
+            case ConfigPageKind.Spectrum:
+            {
+                var page = new SpectrumSettingsView(RefreshSpectrumPlacement, _player);
+                page.CloseRequested += CloseConfigPage;
+                page.ShowPageCloseButton();
+                view = page;
+                break;
+            }
+            case ConfigPageKind.DesktopLyrics:
+            {
+                var page = new DesktopLyricsSettingsView(_settings, ApplySettings, _player);
+                page.CloseRequested += CloseConfigPage;
+                view = page;
+                break;
+            }
+            case ConfigPageKind.Download:
+            {
+                var page = new DownloadSettingsView(_settings, ApplySettings);
+                page.CloseRequested += CloseConfigPage;
+                view = page;
+                break;
+            }
+            case ConfigPageKind.Hotkeys:
+            {
+                var page = new HotkeySettingsView(_settings, () =>
+                {
+                    SettingsStore.Save(_settings);
+                    return ApplyHotkeys();
+                });
+                page.CloseRequested += CloseConfigPage;
+                view = page;
+                _hotkeys.HookEnabled = false;
+                _configHotkeysOwned = true;
+                break;
+            }
+            default:
+                CloseConfigPageImmediate();
+                return;
+        }
+
+        _configView = view;
+        _configPage = kind;
+        configHost.Children.Add(view);
+        UpdateConfigNav();
+
+        if (animateFromHome && !_cleanUi)
+        {
+            AnimateConfigPageIn();
+        }
+        else
+        {
+            libraryHeader.Visibility = Visibility.Collapsed;
+            libraryContent.Visibility = Visibility.Collapsed;
+        }
+
+        if (kind == ConfigPageKind.Hotkeys)
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (ReferenceEquals(_configView, view)) view.Focus();
+            }), DispatcherPriority.Loaded);
+    }
+
+    /// <summary>
+    /// 主页 → 设置页，和「设置页 → 主页」正好反向：主页标题栏 + 列表先淡出（150ms），
+    /// 设置页在 55ms 后淡入并用 200ms 上浮归位。侧栏和播放条原地不动。
+    /// </summary>
+    private void AnimateConfigPageIn()
+    {
+        int gen = ++_configAnimGen;
+
+        // 设置页从透明且略低的位置开始；先关掉命中，避免动画途中点到半透明的按钮。
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 0;
+        var configLift = EnsureLift(configHost);
+        configLift.BeginAnimation(TranslateTransform.YProperty, null);
+        configLift.Y = 10;
+        configHost.IsHitTestVisible = false;
+
+        // 主页这一层先固定为完整显示，再整组淡出。
+        libraryHeader.BeginAnimation(OpacityProperty, null);
+        libraryContent.BeginAnimation(OpacityProperty, null);
+        libraryHeader.Visibility = Visibility.Visible;
+        libraryContent.Visibility = Visibility.Visible;
+        libraryHeader.Opacity = 1;
+        libraryContent.Opacity = 1;
+        var headerLift = EnsureLift(libraryHeader);
+        var contentLift = EnsureLift(libraryContent);
+        headerLift.BeginAnimation(TranslateTransform.YProperty, null);
+        contentLift.BeginAnimation(TranslateTransform.YProperty, null);
+        headerLift.Y = 0;
+        contentLift.Y = 0;
+
+        int pendingOut = 2;
+        Action outStep = () =>
+        {
+            if (--pendingOut > 0) return;
+            if (gen != _configAnimGen) return;
+            libraryHeader.BeginAnimation(OpacityProperty, null);
+            libraryContent.BeginAnimation(OpacityProperty, null);
+            libraryHeader.Opacity = 1;
+            libraryContent.Opacity = 1;
+            libraryHeader.Visibility = Visibility.Collapsed;
+            libraryContent.Visibility = Visibility.Collapsed;
+        };
+
+        var outEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var outDur = new Duration(TimeSpan.FromMilliseconds(150));
+        foreach (var element in new FrameworkElement[] { libraryHeader, libraryContent })
+        {
+            var outAnim = new DoubleAnimation(0, outDur) { EasingFunction = outEase };
+            outAnim.Completed += (_, _) => outStep();
+            element.BeginAnimation(OpacityProperty, outAnim);
+        }
+
+        var delay = TimeSpan.FromMilliseconds(55);
+        var inDur = new Duration(TimeSpan.FromMilliseconds(200));
+        var inEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var fadeIn = new DoubleAnimation(1, inDur)
+        {
+            EasingFunction = inEase,
+            BeginTime = delay,
+        };
+        fadeIn.Completed += (_, _) =>
+        {
+            if (gen != _configAnimGen) return;
+            configHost.BeginAnimation(OpacityProperty, null);
+            configHost.Opacity = 1;
+            configLift.BeginAnimation(TranslateTransform.YProperty, null);
+            configLift.Y = 0;
+            configHost.IsHitTestVisible = true;
+        };
+        configHost.BeginAnimation(OpacityProperty, fadeIn);
+        var liftIn = new DoubleAnimation(0, inDur)
+        {
+            EasingFunction = inEase,
+            BeginTime = delay,
+        };
+        configLift.BeginAnimation(TranslateTransform.YProperty, liftIn);
+    }
+
+    /// <summary>
+    /// 设置页 → 主页：和播放页转场同一个三拍原理 —— 设置页 UI 先淡出，共用的背景不动，
+    /// 主页的标题栏 + 列表随后淡入并轻轻上浮。逻辑上立即进入主页状态，视觉回调用代号判重。
+    /// </summary>
+    private void CloseConfigPage()
+    {
+        if (configHost.Visibility != Visibility.Visible)
+        {
+            ReleaseConfigHotkeys();
+            return;
+        }
+        if (_configPage == null)
+        {
+            // 已经在关闭途中：直接落到主页，避免同一段动画叠两层。
+            FinishConfigClose(showHome: true);
+            return;
+        }
+
+        int gen = ++_configAnimGen;
+        // 如果主页 → 设置页还没播完就反向关闭，从当前透明度接着淡出，别瞬移到全不透明。
+        double configAlpha = configHost.Opacity;
+        if (!double.IsFinite(configAlpha)) configAlpha = 1;
+        configAlpha = Math.Clamp(configAlpha, 0, 1);
+        _configDeferredForPlayer = false;
+        _configView = null;
+        _configPage = null;
+        configHost.IsHitTestVisible = false;
+        ReleaseConfigHotkeys();
+        UpdateConfigNav();
+
+        // Clear any stale animation residue so the fade starts from an exact state.
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = configAlpha;
+        var configLift = EnsureLift(configHost);
+        configLift.BeginAnimation(TranslateTransform.YProperty, null);
+        configLift.Y = 0;
+        libraryHeader.BeginAnimation(OpacityProperty, null);
+        libraryContent.BeginAnimation(OpacityProperty, null);
+        libraryHeader.Opacity = 1;
+        libraryContent.Opacity = 1;
+        var headerLift = EnsureLift(libraryHeader);
+        var contentLift = EnsureLift(libraryContent);
+        headerLift.BeginAnimation(TranslateTransform.YProperty, null);
+        contentLift.BeginAnimation(TranslateTransform.YProperty, null);
+        headerLift.Y = 0;
+        contentLift.Y = 0;
+
+        if (!_cleanUi)
+        {
+            libraryHeader.Visibility = Visibility.Visible;
+            libraryContent.Visibility = Visibility.Visible;
+            libraryHeader.Opacity = 0;
+            libraryContent.Opacity = 0;
+            headerLift.Y = 10;
+            contentLift.Y = 10;
+        }
+
+        int pending = _cleanUi ? 1 : 3;
+        Action step = () =>
+        {
+            if (--pending > 0) return;
+            if (gen != _configAnimGen) return;
+            FinishConfigClose(showHome: true);
+        };
+
+        var outEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var outAnim = new DoubleAnimation(0, new Duration(TimeSpan.FromMilliseconds(150)))
+        {
+            EasingFunction = outEase,
+        };
+        outAnim.Completed += (_, _) => step();
+        configHost.BeginAnimation(OpacityProperty, outAnim);
+
+        if (!_cleanUi)
+        {
+            // 等设置页退掉一小半再让主页进来，读起来是"旧页退 → 新页浮出"，而不是两张纸硬叠。
+            var delay = TimeSpan.FromMilliseconds(55);
+            var inDur = new Duration(TimeSpan.FromMilliseconds(200));
+            var inEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var headerIn = new DoubleAnimation(1, inDur)
+            {
+                EasingFunction = inEase,
+                BeginTime = delay,
+            };
+            headerIn.Completed += (_, _) => step();
+            libraryHeader.BeginAnimation(OpacityProperty, headerIn);
+            var headerUp = new DoubleAnimation(0, inDur)
+            {
+                EasingFunction = inEase,
+                BeginTime = delay,
+            };
+            headerLift.BeginAnimation(TranslateTransform.YProperty, headerUp);
+
+            var contentIn = new DoubleAnimation(1, inDur)
+            {
+                EasingFunction = inEase,
+                BeginTime = delay,
+            };
+            contentIn.Completed += (_, _) => step();
+            libraryContent.BeginAnimation(OpacityProperty, contentIn);
+            var contentUp = new DoubleAnimation(0, inDur)
+            {
+                EasingFunction = inEase,
+                BeginTime = delay,
+            };
+            contentLift.BeginAnimation(TranslateTransform.YProperty, contentUp);
+        }
+    }
+
+    /// <summary>设置页立即关闭并恢复主页；局部换页 / 打断转场 / 收尾都走这里。</summary>
+    private void CloseConfigPageImmediate() => FinishConfigClose(showHome: true);
+
+    /// <summary>关到主页的终点：设置页控件从树上摘掉，主页标题栏和列表固定为完全显示。</summary>
+    private void FinishConfigClose(bool showHome)
+    {
+        _configAnimGen++;
+        _configDeferredForPlayer = false;
+        _configView = null;
+        _configPage = null;
+        ReleaseConfigHotkeys();
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 1;
+        var configLift = EnsureLift(configHost);
+        configLift.BeginAnimation(TranslateTransform.YProperty, null);
+        configLift.Y = 0;
+        configHost.IsHitTestVisible = true;
+        configHost.Children.Clear();
+        configHost.Visibility = Visibility.Collapsed;
+        ResetLibraryBodyVisuals(showHome);
+        UpdateConfigNav();
+    }
+
+    /// <summary>
+    /// 设置页 → 播放页：逻辑上先关掉设置页（释放快捷键钩子、恢复侧栏选中），
+    /// 控件留在 configHost 里跟随 libraryLayer 整层淡出；播放页入场完成后再调用
+    /// <see cref="FinishDeferredConfigPage"/> 摘掉。
+    /// </summary>
+    private bool DetachConfigPageForPlayer()
+    {
+        if (_configPage == null || configHost.Visibility != Visibility.Visible) return false;
+        _configAnimGen++;
+        _configView = null;
+        _configPage = null;
+        ReleaseConfigHotkeys();
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 1;
+        var configLift = EnsureLift(configHost);
+        configLift.BeginAnimation(TranslateTransform.YProperty, null);
+        configLift.Y = 0;
+        configHost.IsHitTestVisible = false;
+        ResetLibraryBodyVisuals(show: false);
+        _configDeferredForPlayer = true;
+        UpdateConfigNav();
+        return true;
+    }
+
+    /// <summary>延后清理：设置页已经随旧画面淡完，摘掉控件并恢复主页的可见状态。</summary>
+    private void FinishDeferredConfigPage()
+    {
+        if (!_configDeferredForPlayer) return;
+        _configDeferredForPlayer = false;
+        _configAnimGen++;
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 1;
+        var configLift = EnsureLift(configHost);
+        configLift.BeginAnimation(TranslateTransform.YProperty, null);
+        configLift.Y = 0;
+        configHost.IsHitTestVisible = true;
+        configHost.Children.Clear();
+        configHost.Visibility = Visibility.Collapsed;
+        ResetLibraryBodyVisuals(show: true);
+    }
+
+    private static TranslateTransform EnsureLift(FrameworkElement element)
+    {
+        if (element.RenderTransform is TranslateTransform lift) return lift;
+        lift = new TranslateTransform();
+        element.RenderTransform = lift;
+        return lift;
+    }
+
+    /// <summary>主页标题栏 / 列表：停掉动画、归位、按参数显示或收起。</summary>
+    private void ResetLibraryBodyVisuals(bool show)
+    {
+        foreach (var element in new FrameworkElement[] { libraryHeader, libraryContent })
+        {
+            element.BeginAnimation(OpacityProperty, null);
+            element.Opacity = 1;
+            var lift = EnsureLift(element);
+            lift.BeginAnimation(TranslateTransform.YProperty, null);
+            lift.Y = 0;
+            element.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void ReleaseConfigHotkeys()
+    {
+        if (!_configHotkeysOwned) return;
+        _hotkeys.HookEnabled = true;
+        _configHotkeysOwned = false;
+    }
+
+    /// <summary>Paints the sidebar selection: local/online normally, or the open config page.</summary>
+    private void UpdateConfigNav()
+    {
+        var transparent = (Brush)FindResource("TransparentButtonBrush");
+        var active = (Brush)FindResource("NavActiveBrush");
+        var buttons = new[] { btnOpenAppearance, btnOpenSpectrum, btnOpenSettings, btnOpenDownload, btnOpenHotkeys };
+        var kinds = new[]
+        {
+            ConfigPageKind.Appearance, ConfigPageKind.Spectrum, ConfigPageKind.DesktopLyrics,
+            ConfigPageKind.Download, ConfigPageKind.Hotkeys,
+        };
+        for (int i = 0; i < buttons.Length; i++)
+            buttons[i].Background = _configPage == kinds[i] ? active : transparent;
+        if (_configPage != null)
+        {
+            btnLocal.Background = transparent;
+            btnOnline.Background = transparent;
+        }
+        else
+        {
+            btnLocal.Background = _libraryActive ? active : transparent;
+            btnOnline.Background = _player.IsOnlineView ? active : transparent;
+        }
+    }
+
+    private void OnOpenSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (TryOpenConfigPage(ConfigPageKind.DesktopLyrics)) return;
+        OpenSettings();
+    }
 
     /// <summary>侧栏的检查更新：更新源随包发布（update-feed.txt 或编译时烘进去），
     /// 用户自己填过设置就用设置的。</summary>
@@ -2949,6 +3788,7 @@ public partial class MainWindow : Window
 
     private void OnOpenSpectrumClick(object sender, RoutedEventArgs e)
     {
+        if (TryOpenConfigPage(ConfigPageKind.Spectrum)) return;
         if (_spectrumWindow is { IsVisible: true })
         {
             _spectrumWindow.Activate();
@@ -2970,6 +3810,7 @@ public partial class MainWindow : Window
 
     private void OnOpenAppearanceClick(object sender, RoutedEventArgs e)
     {
+        if (TryOpenConfigPage(ConfigPageKind.Appearance)) return;
         if (_appearanceWindow is { IsVisible: true })
         {
             _appearanceWindow.Activate();
@@ -2996,7 +3837,11 @@ public partial class MainWindow : Window
 
     private DownloadWindow? _downloadWindow;
 
-    private void OnOpenDownloadClick(object sender, RoutedEventArgs e) => OpenDownloadSettings();
+    private void OnOpenDownloadClick(object sender, RoutedEventArgs e)
+    {
+        if (TryOpenConfigPage(ConfigPageKind.Download)) return;
+        OpenDownloadSettings();
+    }
 
     /// <summary>下载与存储 sits on its own — the user explicitly did not want the download folder
     /// buried in the desktop-lyrics window.</summary>
@@ -3102,7 +3947,10 @@ public partial class MainWindow : Window
             if (themeScrim != null) themeScrim.Opacity = scrim;
             changed = true;
         }
-        if (changed) UpdatePictureInk();
+        if (changed)
+        {
+            UpdatePictureInk();
+        }
         ScheduleSettingsSave();
     }
 
@@ -3112,6 +3960,13 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdatePictureInk()
     {
+        // In-app glass uses a fixed light ink set: translucent surfaces can sit over a bright or dark
+        // cover, and flipping the whole UI's text to dark on a bright cover would fight the glass.
+        if (_settings.GlassUi)
+        {
+            Services.Palette.ClearInk(this);
+            return;
+        }
         string raw = (_settings.ThemeImage ?? "").Trim();
         bool picture = _coverBackdropOverride ||
                        string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase) ||
@@ -3149,6 +4004,9 @@ public partial class MainWindow : Window
     /// </summary>
     private void ApplyThemeImageGeometry(double blur)
     {
+        // On the first custom backdrop image this can be called before the blur field is known
+        // (NaN). Math.Max(16, NaN) is NaN, and a NaN Margin is rejected as "Auto" by WPF.
+        if (double.IsNaN(blur) || double.IsInfinity(blur)) blur = 0;
         double pad = Math.Max(16, blur * 2 + 16);
         var margin = new Thickness(-pad);
         if (themeImage.Margin != margin) themeImage.Margin = margin;
@@ -3202,8 +4060,12 @@ public partial class MainWindow : Window
     public void ApplyAppearance()
     {
         string raw = (_settings.ThemeImage ?? "").Trim();
+        bool glassUi = _settings.GlassUi;
+        // New in-app glass always keeps a cover behind the UI. If the user has no background image
+        // configured, fall back to the playing track's cover without rewriting their setting.
         bool coverMode = _coverBackdropOverride ||
-                         string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase);
+                         string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase) ||
+                         (glassUi && raw.Length == 0);
         string path = !coverMode && raw.Length > 0 && System.IO.File.Exists(raw) ? raw : "";
         bool photo = coverMode || path.Length > 0;
         // The picture has to be resolved *before* the palette: the ink colour is chosen from what is
@@ -3227,7 +4089,7 @@ public partial class MainWindow : Window
             int see = Math.Clamp(Services.SpectrumOptions.Global.PanelSeeThrough, 0, 80);
             cap = (byte)Math.Round(255.0 * (100 - see) / 100.0);
         }
-        Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, cap);
+        Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, cap, glassUi);
         // 背景色选「透明」（8 位 AARRGGBB，alpha=00）时窗口必须是分层窗口才真的透过去看得到下层应用；
         // 这个属性只能在窗口创建前决定，所以切换要重启。若现在还不是玻璃窗口，这里先不透明，
         // 并给一句提示（见下面的 toast）。
@@ -3238,11 +4100,11 @@ public partial class MainWindow : Window
         Background = _seeThrough
             ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))
             : (Brush)FindResource("WindowWashBrush");
-        if (wantSeeThrough && !_glassMode)
+        if (wantSeeThrough && !_glassMode && !glassUi)
             ShowToast("透明背景需要重启后生效");
         // The nav chip and the toolbar keep brush instances, not bindings, so they have to be handed
         // the new palette by hand or they would stay on the colour they were built with.
-        btnLocal.Background = _libraryActive ? (Brush)FindResource("NavActiveBrush") : Brushes.Transparent;
+        UpdateConfigNav();
 
         double opacity = Math.Clamp(_settings.ThemeOpacity, 0, 100) / 100.0;
         themeBackdrop.Opacity = opacity;
@@ -3291,11 +4153,18 @@ public partial class MainWindow : Window
     /// <summary>Song-cover backdrops change with the track, so this runs on every track change.</summary>
     private void RefreshCoverBackdrop()
     {
-        if (!string.Equals((_settings.ThemeImage ?? "").Trim(), Services.Palette.CoverToken,
-                StringComparison.OrdinalIgnoreCase)) return;
+        string raw = (_settings.ThemeImage ?? "").Trim();
+        bool followsCover = _coverBackdropOverride ||
+                            string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase) ||
+                            (_settings.GlassUi && raw.Length == 0);
+        if (!followsCover) return;
         SetThemeImage(_player.Current?.Cover);
-        // A new cover is a new brightness: re-run the palette so the ink follows the picture.
-        ApplyAppearance();
+        if (!_settings.GlassUi)
+        {
+            // A new cover is a new brightness: re-run the palette so the ink follows the picture.
+            // Glass mode uses a fixed light ink set, so it does not need this extra palette pass.
+            ApplyAppearance();
+        }
     }
 
     private BitmapSource? _themeCover;

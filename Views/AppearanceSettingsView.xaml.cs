@@ -8,9 +8,9 @@ namespace CurrentLyrics.Views;
 
 /// <summary>
 /// 界面外观: the paper colour, the backdrop (a photo or the playing track's cover), its opacity and
-/// frosting. Its own window — these apply to the whole app, not to the desktop lyrics.
+/// frosting. Recycled for both the legacy standalone window and the right-side config page.
 /// </summary>
-public partial class AppearanceWindow : Window
+public partial class AppearanceSettingsView : UserControl
 {
     private static readonly string[] SurfacePresets =
     {
@@ -30,7 +30,14 @@ public partial class AppearanceWindow : Window
     private readonly Action? _onBackdrop;
     private bool _initializing = true;
 
-    public AppearanceWindow(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null,
+    /// <summary>Close/back requested by the page host (used by the optional page-only 完成 button).</summary>
+    public event Action? CloseRequested;
+
+    /// <summary>True while the app is restarting after a GlassUi / transparent-window mode change.</summary>
+    internal static bool DebugNoRestart;
+    private bool _restarting;
+
+    public AppearanceSettingsView(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null,
         Action? onBackdrop = null)
     {
         InitializeComponent();
@@ -79,12 +86,29 @@ public partial class AppearanceWindow : Window
         {
             if (!_initializing) Apply(s => s.MinimizeOnClose = false);
         };
+        chkGlassUi.Checked += (_, _) =>
+        {
+            if (_initializing) return;
+            Apply(s => s.GlassUi = true);
+            RestartForModeChange("正在重启以应用玻璃界面…");
+        };
+        chkGlassUi.Unchecked += (_, _) =>
+        {
+            if (_initializing) return;
+            Apply(s => s.GlassUi = false);
+            RestartForModeChange("正在重启以回到旧版界面…");
+        };
 
         txtVersion.Text = Services.UpdateService.CurrentVersion;
         txtUpdateFeed.Text = Services.UpdateService.ResolveFeed(_settings.UpdateFeed);
         LoadFromSettings();
         _initializing = false;
     }
+
+    /// <summary>The page host shows its own close affordance; the legacy window keeps its title-bar ×.</summary>
+    internal void ShowPageCloseButton() => btnPageDone.Visibility = Visibility.Visible;
+
+    private void OnPageDone(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 
     /// <summary>One colour chip; the chosen one gets a light ring.</summary>
     private Button Swatch(string hex, string name, Action<AppSettings> change)
@@ -164,26 +188,42 @@ public partial class AppearanceWindow : Window
         Services.Palette.SurfaceAlpha(
             Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface)) < 0xFF;
 
-    /// <summary>当前这个窗口是不是分层（玻璃）窗口。</summary>
-    private bool WindowIsGlass => (Owner as MainWindow)?.DebugGlassMode ?? false;
+    /// <summary>The main window, whether this view is inside the old window wrapper or the new page host.</summary>
+    private MainWindow? OwnerMain
+    {
+        get
+        {
+            var host = Window.GetWindow(this);
+            return host as MainWindow ?? host?.Owner as MainWindow;
+        }
+    }
 
-    /// <summary>QA 用：只记录、不真的重启。</summary>
-    internal static bool DebugNoRestart;
-
-    private bool _restarting;
+    /// <summary>当前这个窗口是不是分层（透明背景）窗口。</summary>
+    private bool WindowIsGlass => OwnerMain?.DebugGlassMode ?? false;
 
     /// <summary>
-    /// 透明背景要求窗口是分层窗口（AllowsTransparency + 无边框），而这两个属性只能在窗口创建前决定。
-    /// 所以只有「要透明、但当前不是玻璃窗口」这一个方向需要重开：存好设置、把单实例让出来、重新拉起
-    /// 自己。反方向（玻璃窗口换成实色）当场就能画，不必打扰用户。
+    /// 透明背景要求窗口是分层窗口（AllowsTransparency + 无边框），而这只能在窗口创建前决定。
+    /// 玻璃 UI 模式使用普通窗口，不使用透明背景，所以该模式下不触发这条重启路径。
     /// </summary>
     private void RestartIfChromeChanged()
     {
+        if (_settings.GlassUi) return;
         if (!WantsTransparent || WindowIsGlass) return;
+        RestartProcess("正在重启以应用透明背景…");
+    }
+
+    /// <summary>玻璃 UI 开关切换后需要重启，让主窗口按新模式创建。</summary>
+    private void RestartForModeChange(string message)
+    {
+        RestartProcess(message);
+    }
+
+    private void RestartProcess(string message)
+    {
         if (_restarting) return;
         if (DebugNoRestart) return;
         _restarting = true;
-        txtSurfaceHint.Text = "正在重启以应用透明背景…";
+        txtSurfaceHint.Text = message;
         Dispatcher.BeginInvoke(new Action(() =>
         {
             bool started = false;
@@ -203,13 +243,13 @@ public partial class AppearanceWindow : Window
             catch { }
             if (!started)
             {
-                // 起不来就别把自己关掉，否则用户面对的是「点了透明，程序没了」。
+                // 起不来就别把自己关掉，否则用户面对的是「点了切换，程序没了」。
                 txtSurfaceHint.Text = "自动重启失败：请手动关闭后再打开程序。";
                 _restarting = false;
                 Services.SingleInstance.TryAcquire();
                 return;
             }
-            if (Owner is MainWindow main) main.ForceExit();
+            if (OwnerMain is MainWindow main) main.ForceExit();
             else Application.Current.Shutdown();
         }), System.Windows.Threading.DispatcherPriority.Background);
     }
@@ -269,10 +309,12 @@ public partial class AppearanceWindow : Window
     {
         txtThemeOpacity.Text = $"{_settings.ThemeOpacity:0}%";
         txtThemeBlur.Text = $"{_settings.ThemeBlur:0} px";
+        txtThemeScrim.Text = $"{_settings.ThemeScrim:0}%";
         sldThemeOpacity.Value = Math.Clamp(_settings.ThemeOpacity, 0, 100);
         sldThemeBlur.Value = Math.Clamp(_settings.ThemeBlur, 0, 60);
         sldThemeScrim.Value = Math.Clamp(_settings.ThemeScrim, 0, 100);
         chkMinimizeOnClose.IsChecked = _settings.MinimizeOnClose;
+        chkGlassUi.IsChecked = _settings.GlassUi;
         RefreshFields();
     }
 
@@ -287,12 +329,13 @@ public partial class AppearanceWindow : Window
 
         string image = (_settings.ThemeImage ?? "").Trim();
         bool cover = image.Equals(Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase);
-        txtThemeImage.Text = cover
-            ? "当前歌曲封面"
+        bool glassFallback = _settings.GlassUi && image.Length == 0;
+        txtThemeImage.Text = cover || glassFallback
+            ? (glassFallback ? "当前歌曲封面（玻璃界面）" : "当前歌曲封面")
             : image.Length == 0 ? "未设置" : Path.GetFileName(image);
 
         // Opacity and frosting only mean something when something is behind the window.
-        bool hasBackdrop = cover || (image.Length > 0 && File.Exists(image));
+        bool hasBackdrop = cover || glassFallback || (image.Length > 0 && File.Exists(image));
         sldThemeOpacity.IsEnabled = hasBackdrop;
         sldThemeBlur.IsEnabled = hasBackdrop;
         sldThemeOpacity.Opacity = hasBackdrop ? 1 : 0.4;
@@ -322,6 +365,10 @@ public partial class AppearanceWindow : Window
 
 
     private void OnSurfaceSwatchClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        => ShowPickerFor("背景色", _settings.ThemeSurface, "ThemeSurface");
+
+    /// <summary>QA: open the background-colour picker without a synthetic click.</summary>
+    internal void DebugShowSurfacePicker()
         => ShowPickerFor("背景色", _settings.ThemeSurface, "ThemeSurface");
 
     /// <summary>QA：像拖滑块一样改背景暗度，走和用户完全相同的回调链。</summary>
@@ -382,9 +429,9 @@ public partial class AppearanceWindow : Window
             Filter = "更新包 (*.zip)|*.zip|所有文件 (*.*)|*.*",
             CheckFileExists = true,
         };
-        if (dialog.ShowDialog(this) != true) return;
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
         var name = System.IO.Path.GetFileName(dialog.FileName);
-        var answer = MessageBox.Show(this,
+        var answer = MessageBox.Show(Window.GetWindow(this),
             $"用「{name}」替换当前程序并重启？\n\n设置和歌单在 data 文件夹里，会保留。",
             "从文件更新", MessageBoxButton.OKCancel, MessageBoxImage.Question);
         if (answer != MessageBoxResult.OK) return;
@@ -431,7 +478,7 @@ public partial class AppearanceWindow : Window
                 txtUpdateStatus.Text = $"已是最新 {Services.UpdateService.CurrentVersion}";
                 return;
             }
-            var answer = MessageBox.Show(this,
+            var answer = MessageBox.Show(Window.GetWindow(this),
                 $"发现新版本 {manifest.Version}（当前 {Services.UpdateService.CurrentVersion}）\n\n{manifest.Notes}\n\n下载并重启更新？",
                 "检查更新", MessageBoxButton.OKCancel, MessageBoxImage.Question);
             if (answer != MessageBoxResult.OK) return;
@@ -477,7 +524,7 @@ public partial class AppearanceWindow : Window
             Filter = "图片|*.jpg;*.jpeg;*.png;*.webp;*.bmp",
             CheckFileExists = true,
         };
-        if (dialog.ShowDialog(this) != true) return;
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
         Apply(s => s.ThemeImage = dialog.FileName);
         RefreshFields();
     }

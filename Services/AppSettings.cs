@@ -153,6 +153,9 @@ public sealed class AppSettings
     /// <summary>关闭主窗口时缩到任务栏、继续放歌，而不是退出。界面外观里有开关；默认开。</summary>
     public bool MinimizeOnClose { get; set; } = true;
 
+    /// <summary>应用内玻璃界面：按钮、菜单和右侧配置页使用玻璃材质；关闭后回到旧版界面。</summary>
+    public bool GlassUi { get; set; }
+
     /// <summary>以管理员权限运行。游戏基本都以管理员权限启动，未提权的进程在它前台时收不到全局热键、
     /// 低级键盘钩子也不会被调用（UIPI）——这就是「普通应用能按、游戏里按不动」的原因。打开后下次
     /// 启动由启动器提权重开（弹一次 UAC）。快捷键页有开关，默认关。</summary>
@@ -341,6 +344,9 @@ public sealed class AppSettings
         ShowOnStartup = ShowOnStartup,
         // 新字段必须写进 Normalized()：它每次 Load/Save 都跑，漏一个就等于「改了立刻被写回默认值」。
         MinimizeOnClose = MinimizeOnClose,
+        // The in-app glass UI experiment is retired. Keep the property for old settings files,
+        // but never re-enable it on load.
+        GlassUi = false,
         RunElevated = RunElevated,
         ResumeSongPath = ResumeSongPath ?? "",
         ResumePositionMs = double.IsFinite(ResumePositionMs) ? Math.Clamp(ResumePositionMs, 0, 24 * 3600 * 1000.0) : 0,

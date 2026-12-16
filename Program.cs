@@ -3071,6 +3071,11 @@ public static class Program
             RunLiveShot(app, args, settings);
             return;
         }
+        if (args.Contains("--glass-preview"))
+        {
+            RunGlassPreview(app, args, settings);
+            return;
+        }
         if (args.Contains("--selftest"))
         {
             RunSelfTest(app, args, settings);
@@ -6804,6 +6809,165 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
         i = 0;
         while ((i = json.IndexOf(".mp3", i, StringComparison.OrdinalIgnoreCase)) >= 0) { count++; i += 4; }
         return count;
+    }
+
+    /// <summary>
+    /// QA preview for the in-app glass shell. Renders the real window to a PNG (so it works even when
+    /// another window covers the desktop) and optionally opens one config page while doing so.
+    /// </summary>
+    private static void RunGlassPreview(Application app, string[] args, AppSettings settings)
+    {
+        string path = Arg(args, "--glass-preview") ?? "glass-preview.png";
+        string page = Arg(args, "--glass-page") ?? "";
+        settings.GlassUi = !args.Contains("--glass-off");
+        Environment.SetEnvironmentVariable("DARIUS_DEBUG_CONFIG_PAGE", page);
+
+        var controller = new PlayerController(settings);
+        var main = new MainWindow(controller);
+        main.Show();
+        app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        for (int i = 0; i < 9; i++) Pump(app, 350);
+        main.UpdateLayout();
+        Save(main, path);
+        Console.WriteLine($"glass preview saved: {path} (page='{page}')");
+
+        string hoverText = Arg(args, "--glass-hover") ?? "";
+        if (hoverText.Length > 0)
+        {
+            bool shown = main.DebugForceGlassHover(hoverText);
+            for (int i = 0; i < 6; i++) Pump(app, 200);
+            string hoverPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-hover.png");
+            Save(main, hoverPath);
+            Console.WriteLine($"glass hover={shown} ({hoverText}) saved: {hoverPath}");
+        }
+
+        if (args.Contains("--glass-home-config"))
+        {
+            main.DebugOpenConfigPageAnimated();
+            PumpFrames(70);
+            string midPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-to-config-mid.png");
+            Save(main, midPath);
+            Console.WriteLine("home→config mid: " + main.DebugConfigTransitionState());
+            PumpFrames(500);
+            Console.WriteLine("home→config end: " + main.DebugConfigTransitionState());
+            string endPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-to-config-end.png");
+            Save(main, endPath);
+            Console.WriteLine($"home config saved: {midPath} / {endPath}");
+        }
+
+        if (args.Contains("--glass-config-home"))
+        {
+            main.DebugCloseConfigPageAnimated();
+            PumpFrames(70);
+            string midPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-home-mid.png");
+            Save(main, midPath);
+            Console.WriteLine("config→home mid: " + main.DebugConfigTransitionState());
+            PumpFrames(500);
+            Console.WriteLine("config→home end: " + main.DebugConfigTransitionState());
+            string endPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-home-end.png");
+            Save(main, endPath);
+            Console.WriteLine($"config home saved: {midPath} / {endPath}");
+        }
+
+        if (args.Contains("--glass-config-player"))
+        {
+            main.DebugOpenPlayerPageAnimated();
+            PumpFrames(110);
+            string midPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-to-player-mid.png");
+            Save(main, midPath);
+            Console.WriteLine("config→player mid: " + main.DebugConfigTransitionState());
+            PumpFrames(700);
+            Console.WriteLine("config→player end: " + main.DebugConfigTransitionState());
+            string endPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-to-player-end.png");
+            Save(main, endPath);
+            Console.WriteLine($"config player saved: {midPath} / {endPath}");
+        }
+
+        if (args.Contains("--glass-player"))
+        {
+            main.DebugOpenPlayerPage();
+            for (int i = 0; i < 8; i++) Pump(app, 200);
+            string playerPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-player.png");
+            Save(main, playerPath);
+            Console.WriteLine($"glass player saved: {playerPath}");
+        }
+
+        if (args.Contains("--glass-player-more"))
+        {
+            main.PlayerView?.DebugOpenMoreMenu();
+            for (int i = 0; i < 5; i++) Pump(app, 150);
+            string morePath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-player-more.png");
+            Save(main, morePath);
+            Console.WriteLine($"glass player more saved: {morePath}");
+        }
+
+        if (args.Contains("--glass-colorpicker"))
+        {
+            bool shown = main.DebugShowSurfacePicker();
+            for (int i = 0; i < 5; i++) Pump(app, 150);
+            string colorPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-colorpicker.png");
+            Save(main, colorPath);
+            Console.WriteLine($"glass color picker={shown}: {colorPath}");
+        }
+
+        if (args.Contains("--glass-prompt"))
+        {
+            main.DebugShowPrompt();
+            for (int i = 0; i < 3; i++) Pump(app, 200);
+            string promptPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-prompt.png");
+            Save(main, promptPath);
+            Console.WriteLine($"glass prompt saved: {promptPath}");
+        }
+
+        if (args.Contains("--glass-picker"))
+        {
+            main.DebugShowPlaylistPicker();
+            for (int i = 0; i < 3; i++) Pump(app, 200);
+            string pickerPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-picker.png");
+            Save(main, pickerPath);
+            Console.WriteLine($"glass picker saved: {pickerPath}");
+        }
+
+        if (args.Contains("--glass-menu"))
+        {
+            main.DebugOpenSongMenu();
+            for (int i = 0; i < 3; i++) Pump(app, 200);
+            var menu = main.DebugSongMenu;
+            if (menu != null && menu.ActualWidth > 8 && menu.ActualHeight > 8)
+            {
+                string menuPath = Path.Combine(
+                    Path.GetDirectoryName(path) ?? ".",
+                    Path.GetFileNameWithoutExtension(path) + "-menu.png");
+                menu.UpdateLayout();
+                SaveVisual(menu, (int)Math.Ceiling(menu.ActualWidth), (int)Math.Ceiling(menu.ActualHeight), menuPath);
+                Console.WriteLine($"glass menu saved: {menuPath}");
+            }
+        }
+        main.ForceExit();
     }
 
     private static void RunUiShot(Application app, string[] args, AppSettings settings)

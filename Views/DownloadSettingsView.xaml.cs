@@ -8,16 +8,19 @@ namespace CurrentLyrics.Views;
 
 /// <summary>
 /// 下载与存储: where 下载到本地 puts files, at which quality, and whether a finished download
-/// joins 本地音乐. Its own window — it has nothing to do with the desktop lyrics, and the lyric
-/// settings window was the wrong place for it (user asked for that separation).
+/// joins 本地音乐. Recycled for both the old standalone window (GlassUi off) and the new
+/// right-side config page (GlassUi on); the host owns how it is dismissed.
 /// </summary>
-public partial class DownloadWindow : Window
+public partial class DownloadSettingsView : UserControl
 {
     private readonly AppSettings _settings;
     private readonly Action<AppSettings> _onApply;
     private bool _initializing = true;
 
-    public DownloadWindow(AppSettings settings, Action<AppSettings> onApply)
+    /// <summary>Close/back requested by the page's own 完成 button.</summary>
+    public event Action? CloseRequested;
+
+    public DownloadSettingsView(AppSettings settings, Action<AppSettings> onApply)
     {
         InitializeComponent();
         _settings = settings;
@@ -129,7 +132,7 @@ public partial class DownloadWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "打不开目录：\n" + folder + "\n\n" + ex.Message, "下载与存储",
+            MessageBox.Show(Window.GetWindow(this), "打不开目录：\n" + folder + "\n\n" + ex.Message, "下载与存储",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
@@ -154,5 +157,5 @@ public partial class DownloadWindow : Window
         _onApply(_settings);
     }
 
-    private void OnDone(object sender, RoutedEventArgs e) => Close();
+    private void OnDone(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 }

@@ -14,8 +14,11 @@ namespace CurrentLyrics.Views;
 /// <see cref="KeyEventArgs.ImeProcessedKey"/> 里 —— 旧实现直接读 e.Key，所以「Ctrl+P」在这台机器上
 /// 根本录不进去，只会提示「最多两个键」。
 /// </summary>
-public partial class HotkeyWindow : Window
+public partial class HotkeySettingsView : UserControl
 {
+    /// <summary>Close/back requested by the page's own 完成 button.</summary>
+    public event Action? CloseRequested;
+
     private static readonly (HotkeyAction Action, string Label, string Default)[] Rows =
     {
         (HotkeyAction.AboveApps, "显示在其他应用上方", AppSettings.DefaultKeyAboveApps),
@@ -36,7 +39,7 @@ public partial class HotkeyWindow : Window
     private readonly Dictionary<HotkeyAction, string> _names = new();
     private HotkeyAction? _recording;
 
-    public HotkeyWindow(AppSettings settings, Func<IReadOnlyList<HotkeyAction>> onApply)
+    public HotkeySettingsView(AppSettings settings, Func<IReadOnlyList<HotkeyAction>> onApply)
     {
         InitializeComponent();
         _settings = settings;
@@ -48,6 +51,15 @@ public partial class HotkeyWindow : Window
         // One handler for the whole window: whichever element has focus, the next chord lands here.
         PreviewKeyDown += OnWindowKey;
         PreviewKeyUp += (_, e) => { if (_recording != null) e.Handled = true; };
+    }
+
+    private MainWindow? OwnerMain
+    {
+        get
+        {
+            var host = Window.GetWindow(this);
+            return host as MainWindow ?? host?.Owner as MainWindow;
+        }
     }
 
     /// <summary>
@@ -82,7 +94,7 @@ public partial class HotkeyWindow : Window
             return;
         }
         // 新的管理员进程已经起来：本进程必须真退出，否则两个实例会抢同一批热键。
-        if (Owner is MainWindow main) main.ForceExit();
+        if (OwnerMain is MainWindow main) main.ForceExit();
         else Application.Current.Shutdown();
     }
 
@@ -309,7 +321,7 @@ public partial class HotkeyWindow : Window
             : $"已恢复默认，但有 {failed.Count} 个被别的程序占用。";
     }
 
-    private void OnClose(object sender, RoutedEventArgs e) => Close();
+    private void OnClose(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 
     // ---- QA hooks (Program.cs --hotkey-capture-qa) ------------------------------------------
     /// <summary>Starts recording the way a mouse click does, so a synthetic key event can be routed

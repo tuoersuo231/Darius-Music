@@ -396,7 +396,7 @@ public sealed class NowPlayingView : Grid
             ToolTip = "播放器设置",
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 10, 16, 0),
+            Margin = new Thickness(0, 10, 90, 0),
         };
         _moreButton.Click += (_, _) => ToggleMoreMenu();
 
@@ -1277,8 +1277,8 @@ public sealed class NowPlayingView : Grid
         _moreHost.Child = new Border
         {
             Width = width,
-            Background = new SolidColorBrush(Color.FromArgb(0xF7, 0x14, 0x17, 0x1E)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x33, 0x3B, 0x4C)),
+            Background = new SolidColorBrush(Color.FromArgb(0xB0, 0x14, 0x17, 0x1E)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, 0x33, 0x3B, 0x4C)),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(14),
             Child = new ScrollViewer

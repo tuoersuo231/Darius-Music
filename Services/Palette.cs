@@ -115,7 +115,8 @@ public static class Palette
     /// pinned high, so the interface stays readable no matter what is picked, and the colour is
     /// carried by the side bar and the top band instead of bleeding into every panel.
     /// </summary>
-    public static byte Apply(string accentHex, string surfaceHex, bool glassy = false, byte maxPlate = 0xFF)
+    public static byte Apply(string accentHex, string surfaceHex, bool glassy = false, byte maxPlate = 0xFF,
+                             bool glassUi = false)
     {
         ApplyCount++;
         var resources = Application.Current?.Resources;
@@ -192,7 +193,11 @@ public static class Palette
         // 下面的窗口（用户：全透明背景下右键菜单必须精准点到文字笔画才生效）。给它们留 1/255 的
         // 底 —— 肉眼看不出来，但那一块不再是"完全透明"，点击就落在菜单上。
         Set(resources, "PopupBrush", Solid(WithAlpha(panel, Math.Max(plate, (byte)1))));
+        Set(resources, "MenuTintBrush", Solid(WithAlpha(panel, Math.Max(plate, (byte)1))));
         Set(resources, "InsetBrush", Solid(WithAlpha(inset, plate)));
+        // The switch is deliberately kept as-is in the glass UI, so it gets the same track colour it
+        // had in the normal palette instead of following the glass inset brush.
+        Set(resources, "SwitchTrackBrush", Solid(WithAlpha(inset, plate)));
         // No hairlines anywhere (user request, 1.2.66): the app is meant to read as floating text and
         // artwork, with or without a background colour. Structure comes from spacing, not from rules.
         Set(resources, "HairlineBrush", Solid(Colors.Transparent));
@@ -282,7 +287,79 @@ public static class Palette
         };
         accentLine.Freeze();
         Set(resources, "AccentLineBrush", accentLine);
+
+        // Normal UI: the glass-only resource keys resolve to the exact legacy appearance.
+        Set(resources, "GlassDialogCardBrush", Solid(Color.FromArgb(0xF2, 0x16, 0x1C, 0x27)));
+        Set(resources, "TransparentButtonBrush", Solid(Colors.Transparent));
+        Set(resources, "TransparentButtonBorderBrush", Solid(Colors.Transparent));
+        Set(resources, "ConfigPageScrimBrush", Solid(Colors.Transparent));
+        Set(resources, "ButtonSheenBrush", Solid(Colors.Transparent));
+        Set(resources, "ButtonSheenHoverBrush", Solid(Colors.Transparent));
+        Set(resources, "ButtonRimBrush", Solid(Colors.Transparent));
+        Set(resources, "IconButtonFaceBrush", Solid(Colors.Transparent));
+        Set(resources, "IconButtonBorderBrush", Solid(Colors.Transparent));
+        Set(resources, "PlayButtonFaceBrush", Solid(Color.FromRgb(0xF4, 0xF6, 0xFA)));
+        Set(resources, "PlayButtonHoverBrush", Solid(Colors.White));
+        Set(resources, "PlayButtonPressedBrush", Solid(Color.FromRgb(0xDD, 0xE3, 0xEC)));
+        Set(resources, "PlayButtonHoverForegroundBrush", Solid(Color.FromRgb(0x0A, 0x0C, 0x10)));
+        // Buttons keep their legacy idle/hover colours even in glass mode; glass is a hover-only
+        // surface (see GlassRefractionLayer), not a permanent fill or outline.
+        Set(resources, "ButtonFaceBrush", Solid(WithAlpha(panel, plate)));
+        Set(resources, "ButtonHoverBrush", Solid(WithAlpha(inset, plate)));
+        Set(resources, "ButtonPressedBrush", Solid(WithAlpha(hover, plate)));
+        Set(resources, "ButtonBorderBrush", Solid(Colors.Transparent));
+        Set(resources, "IconButtonFaceHoverBrush", Solid(WithAlpha(hover, plate)));
+
+        if (glassUi) ApplyInAppGlass(resources, accent, accentHi, accentLo);
         return plate;
+    }
+
+    /// <summary>
+    /// The in-app glass palette: the main window stays a normal, opaque WPF window; the window's own
+    /// (blurred) cover stays visible through translucent panels, and buttons carry a soft highlight
+    /// plus a thin rim so they read as glass rather than as flat tinted rectangles.
+    /// </summary>
+    private static void ApplyInAppGlass(ResourceDictionary resources, Color accent, Color accentHi, Color accentLo)
+    {
+        // Structural sections and cards are completely clear. The cover is the only background;
+        // no grey/blue tint is composited per region (user: 不要在任何一个区块里套色彩层).
+        Set(resources, "WindowBrush", Solid(Color.FromRgb(0x05, 0x07, 0x0C)));
+        var wash = new RadialGradientBrush
+        {
+            GradientOrigin = new Point(0.12, 0.02),
+            Center = new Point(0.12, 0.02),
+            RadiusX = 1.1,
+            RadiusY = 0.9,
+            GradientStops =
+            {
+                new GradientStop(Color.FromRgb(0x0D, 0x16, 0x2A), 0),
+                new GradientStop(Color.FromRgb(0x05, 0x07, 0x0C), 0.62),
+            },
+        };
+        wash.Freeze();
+        Set(resources, "WindowWashBrush", wash);
+        Set(resources, "SidebarBrush", Solid(Colors.Transparent));
+        Set(resources, "CardBrush", Solid(Colors.Transparent));
+        Set(resources, "SurfaceBrush", Solid(Colors.Transparent));
+        Set(resources, "CardGradientBrush", Solid(Colors.Transparent));
+        Set(resources, "ConfigPageScrimBrush", Solid(Colors.Transparent));
+        Set(resources, "GlassDialogCardBrush", Solid(Colors.Transparent));
+        // Context menu plate stays hit-testable; the live blurred backdrop supplies the visual.
+        Set(resources, "MenuTintBrush", Solid(Color.FromArgb(1, 0, 0, 0)));
+        // Same "no hairlines" choice the normal palette has honoured since 1.2.66.
+        Set(resources, "HairlineBrush", Solid(Colors.Transparent));
+        Set(resources, "HairlineSoftBrush", Solid(Colors.Transparent));
+        Set(resources, "AccentSoftBrush", Solid(Colors.Transparent));
+        Set(resources, "TextBrush", Solid(Color.FromRgb(0xF7, 0xFA, 0xFF)));
+        Set(resources, "TextDimBrush", Solid(Color.FromRgb(0xD4, 0xDF, 0xF1)));
+        Set(resources, "TextFaintBrush", Solid(Color.FromRgb(0xAD, 0xBC, 0xD4)));
+        // The play orb becomes clear glass on hover; its glyph must switch from dark to white.
+        Set(resources, "PlayButtonHoverForegroundBrush", Solid(Colors.White));
+
+        // Control surfaces that are not section plates (inputs, combo boxes, slider grooves) keep
+        // their normal interaction fills; only the big regions lose their colour layers.
+        _ = accentHi;
+        _ = accentLo;
     }
     /// <summary>QA: how many times the whole colour ramp was rebuilt. Dragging 背景暗度 /
     /// 背景不透明度 must not move this (that rebuild is what made the screen flicker).</summary>

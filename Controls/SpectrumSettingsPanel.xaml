@@ -1,4 +1,4 @@
-<UserControl x:Class="CurrentLyrics.Controls.SpectrumSettingsPanel"
+﻿<UserControl x:Class="CurrentLyrics.Controls.SpectrumSettingsPanel"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:CurrentLyrics.Controls"
@@ -7,7 +7,7 @@
   <StackPanel Margin="0,0,6,10">
 
     <!-- 开关 -->
-    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
+    <Border Background="Transparent" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
       <StackPanel>
         <Grid x:Name="rowEnabled" Margin="0,6">
           <TextBlock Text="启用频谱" FontSize="13" VerticalAlignment="Center" />
@@ -39,7 +39,7 @@
     </Border>
 
     <!-- 尺寸 -->
-    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
+    <Border Background="Transparent" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
       <StackPanel>
         <StackPanel Margin="0,8">
           <Grid>
@@ -94,7 +94,7 @@
     </Border>
 
     <!-- 颜色 -->
-    <Border x:Name="colorCard" Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
+    <Border x:Name="colorCard" Background="Transparent" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
       <StackPanel>
         <Grid>
           <TextBlock Text="颜色" FontSize="13" VerticalAlignment="Center" />
@@ -131,7 +131,7 @@
     </Border>
 
     <!-- 色盘（点「自选颜色…」才展开） -->
-    <Border x:Name="pickerCard" Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0" Visibility="Collapsed">
+    <Border x:Name="pickerCard" Background="Transparent" CornerRadius="14" Padding="18,14" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0" Visibility="Collapsed">
       <StackPanel>
         <TextBlock Text="频谱颜色" Style="{StaticResource H2}" FontSize="13" Margin="0,0,0,10" />
         <ContentControl x:Name="pickerHost" />
@@ -139,7 +139,7 @@
     </Border>
 
     <!-- 频段 -->
-    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
+    <Border Background="Transparent" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
       <StackPanel>
         <StackPanel Margin="0,8">
           <Grid>
@@ -166,7 +166,7 @@
     </Border>
 
     <!-- 动态 -->
-    <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
+    <Border Background="Transparent" CornerRadius="14" Padding="18,10" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" Margin="0,12,0,0">
       <StackPanel>
         <StackPanel Margin="0,8">
           <Grid>

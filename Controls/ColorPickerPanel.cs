@@ -33,6 +33,7 @@ public sealed class ColorPickerPanel : Grid
     private double _sat = 0.75;
     private double _value = 1.0;
     private bool _syncing;
+    private bool _initializing;
 
     public string Hex => $"{Current.R:X2}{Current.G:X2}{Current.B:X2}";
     private Color Current => HsvToColor(_hue, _sat, _value);
@@ -189,13 +190,18 @@ public sealed class ColorPickerPanel : Grid
         SetRow(footer, 3);
         Children.Add(footer);
 
+        _initializing = true;
         SetFromHex(initialHex);
+        _initializing = false;
         Loaded += (_, _) => Paint();
     }
 
     private void SetFromHex(string hex)
     {
         var text = (hex ?? "").Trim().TrimStart('#');
+        // ThemeSurface can be AARRGGBB ("00RRGGBB" means transparent background);
+        // the picker edits only the RGB part.
+        if (text.Length == 8) text = text.Substring(2);
         if (text.Length != 6) text = "4C8DFF";
         try
         {
@@ -223,7 +229,7 @@ public sealed class ColorPickerPanel : Grid
         else _hue = 60 * ((r - g) / d + 4);
         if (_hue < 0) _hue += 360;
         Paint();
-        ColorChanged?.Invoke(Hex);
+        if (!_initializing) ColorChanged?.Invoke(Hex);
     }
 
     private void Paint()

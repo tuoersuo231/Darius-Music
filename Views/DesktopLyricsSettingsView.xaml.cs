@@ -5,8 +5,11 @@ using CurrentLyrics.Services;
 
 namespace CurrentLyrics.Views;
 
-public partial class SettingsWindow : Window
+public partial class DesktopLyricsSettingsView : UserControl
 {
+    /// <summary>Close/back requested by the page's own 完成 button.</summary>
+    public event Action? CloseRequested;
+
     private readonly AppSettings _settings;
     private readonly Action<AppSettings> _onApply;
     private bool _initializing = true;
@@ -14,7 +17,7 @@ public partial class SettingsWindow : Window
     private readonly PlayerController? _player;
     private System.Windows.Threading.DispatcherTimer? _songTimer;
 
-    public SettingsWindow(AppSettings settings, Action<AppSettings> onApply, PlayerController? player = null)
+    public DesktopLyricsSettingsView(AppSettings settings, Action<AppSettings> onApply, PlayerController? player = null)
     {
         InitializeComponent();
         _settings = settings;
@@ -26,7 +29,7 @@ public partial class SettingsWindow : Window
         _songTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         _songTimer.Tick += (_, _) => RefreshSongOffset();
         _songTimer.Start();
-        Closed += (_, _) => _songTimer?.Stop();
+        Unloaded += (_, _) => _songTimer?.Stop();
 
         chkEnable.Checked += (_, _) => Apply(s => s.Enabled = true);
         chkEnable.Unchecked += (_, _) => Apply(s => s.Enabled = false);
@@ -346,5 +349,5 @@ public partial class SettingsWindow : Window
         _onApply(_settings);
     }
 
-    private void OnDone(object sender, RoutedEventArgs e) => Close();
+    private void OnDone(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 }
