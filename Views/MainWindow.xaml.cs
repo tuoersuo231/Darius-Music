@@ -31,6 +31,9 @@ public partial class MainWindow : Window
     /// <summary>The five settings surfaces that live on the right in GlassUi mode.</summary>
     private enum ConfigPageKind { Appearance, Spectrum, DesktopLyrics, Download, Hotkeys }
 
+    /// <summary>How a settings page should enter: immediately, from home, or from another settings page.</summary>
+    private enum ConfigOpenEffect { None, FromHome, FromSettings }
+
     private UserControl? _configView;
     private ConfigPageKind? _configPage;
     private bool _configHotkeysOwned;
@@ -2916,7 +2919,10 @@ public partial class MainWindow : Window
     /// 截图不会抓到半透明的一帧。</summary>
     /// <summary>QA: start the home → settings transition and let the caller sample mid-flight.</summary>
     internal void DebugOpenConfigPageAnimated() =>
-        OpenConfigPage(ConfigPageKind.Appearance, animateFromHome: true);
+        OpenConfigPage(ConfigPageKind.Appearance, ConfigOpenEffect.FromHome);
+
+    /// <summary>QA: start a settings → settings transition (Appearance → Spectrum) without snapping.</summary>
+    internal void DebugSwitchConfigPageAnimated() => TryOpenConfigPage(ConfigPageKind.Spectrum);
 
     /// <summary>QA: start the settings → home transition and let the caller sample mid-flight.</summary>
     internal void DebugCloseConfigPageAnimated() => CloseConfigPage();
@@ -3294,24 +3300,72 @@ public partial class MainWindow : Window
             CloseConfigPage();
             return true;
         }
-        // 从主页第一次进入设置页走转场；设置页之间互相切换仍然立即换页。
-        OpenConfigPage(kind, animateFromHome: !configActive);
+        // 从主页第一次进入设置页、以及设置页之间互相切换，都走各自的转场。
+        OpenConfigPage(kind, configActive ? ConfigOpenEffect.FromSettings : ConfigOpenEffect.FromHome);
         return true;
     }
 
-    private void OpenConfigPage(ConfigPageKind kind, bool animateFromHome = false)
+    private void OpenConfigPage(ConfigPageKind kind, ConfigOpenEffect effect = ConfigOpenEffect.None)
     {
-        // Clear any old visual first; switching pages is still instant.
-        CloseConfigPageImmediate();
-        configHost.Visibility = Visibility.Visible;
-        configHost.BeginAnimation(OpacityProperty, null);
-        configHost.Opacity = 1;
-        configHost.IsHitTestVisible = true;
-        var initialLift = EnsureLift(configHost);
-        initialLift.BeginAnimation(TranslateTransform.YProperty, null);
-        initialLift.Y = 0;
+        UserControl? oldView = effect == ConfigOpenEffect.FromSettings ? PrepareConfigPageForSwitch() : null;
+        if (oldView == null)
+        {
+            // Immediate open (startup/QA) or opening from home: clear any old visual first.
+            CloseConfigPageImmediate();
+            configHost.Visibility = Visibility.Visible;
+            configHost.BeginAnimation(OpacityProperty, null);
+            configHost.Opacity = 1;
+            configHost.IsHitTestVisible = true;
+            var initialLift = EnsureLift(configHost);
+            initialLift.BeginAnimation(TranslateTransform.YProperty, null);
+            initialLift.Y = 0;
+        }
 
-        UserControl view;
+        UserControl? view = CreateConfigPage(kind);
+        if (view == null)
+        {
+            CloseConfigPageImmediate();
+            return;
+        }
+
+        _configView = view;
+        _configPage = kind;
+        if (oldView != null)
+        {
+            // 设置页 → 设置页：旧页和新页同时在 configHost 里，旧页先淡出，新页稍后淡入上浮。
+            view.BeginAnimation(OpacityProperty, null);
+            view.Opacity = 0;
+            var newLift = EnsureLift(view);
+            newLift.BeginAnimation(TranslateTransform.YProperty, null);
+            newLift.Y = 10;
+            configHost.Children.Add(view);
+            UpdateConfigNav();
+            AnimateConfigPageSwitch(oldView, view);
+        }
+        else
+        {
+            configHost.Children.Add(view);
+            UpdateConfigNav();
+            if (effect == ConfigOpenEffect.FromHome && !_cleanUi)
+            {
+                AnimateConfigPageIn();
+            }
+            else
+            {
+                libraryHeader.Visibility = Visibility.Collapsed;
+                libraryContent.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (kind == ConfigPageKind.Hotkeys)
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (ReferenceEquals(_configView, view)) view.Focus();
+            }), DispatcherPriority.Loaded);
+    }
+
+    private UserControl? CreateConfigPage(ConfigPageKind kind)
+    {
         switch (kind)
         {
             case ConfigPageKind.Appearance:
@@ -3319,30 +3373,26 @@ public partial class MainWindow : Window
                 var page = new AppearanceSettingsView(_settings, ApplySettings, ApplyAppearance, ApplyThemeBackdrop);
                 page.CloseRequested += CloseConfigPage;
                 page.ShowPageCloseButton();
-                view = page;
-                break;
+                return page;
             }
             case ConfigPageKind.Spectrum:
             {
                 var page = new SpectrumSettingsView(RefreshSpectrumPlacement, _player);
                 page.CloseRequested += CloseConfigPage;
                 page.ShowPageCloseButton();
-                view = page;
-                break;
+                return page;
             }
             case ConfigPageKind.DesktopLyrics:
             {
                 var page = new DesktopLyricsSettingsView(_settings, ApplySettings, _player);
                 page.CloseRequested += CloseConfigPage;
-                view = page;
-                break;
+                return page;
             }
             case ConfigPageKind.Download:
             {
                 var page = new DownloadSettingsView(_settings, ApplySettings);
                 page.CloseRequested += CloseConfigPage;
-                view = page;
-                break;
+                return page;
             }
             case ConfigPageKind.Hotkeys:
             {
@@ -3352,36 +3402,126 @@ public partial class MainWindow : Window
                     return ApplyHotkeys();
                 });
                 page.CloseRequested += CloseConfigPage;
-                view = page;
                 _hotkeys.HookEnabled = false;
                 _configHotkeysOwned = true;
-                break;
+                return page;
             }
             default:
-                CloseConfigPageImmediate();
-                return;
+                return null;
         }
+    }
 
-        _configView = view;
-        _configPage = kind;
-        configHost.Children.Add(view);
-        UpdateConfigNav();
+    /// <summary>
+    /// 准备「设置页 → 设置页」：保留当前页做淡出，摘掉更早的残留页，并把正在进行的主页/页面动画
+    /// 折算到当前页自己的透明度 / 位移上，避免切换时视觉跳一下。返回旧页。
+    /// </summary>
+    private UserControl? PrepareConfigPageForSwitch()
+    {
+        UserControl? oldView = _configView;
+        if (oldView == null || configHost.Visibility != Visibility.Visible ||
+            !configHost.Children.Contains(oldView))
+            return null;
 
-        if (animateFromHome && !_cleanUi)
+        double hostAlpha = Math.Clamp(configHost.Opacity, 0, 1);
+        var hostLift = EnsureLift(configHost);
+        double hostY = hostLift.Y;
+
+        // 旧回调全部作废，host 自身的动画先落到终点。
+        _configAnimGen++;
+        configHost.BeginAnimation(OpacityProperty, null);
+        configHost.Opacity = 1;
+        hostLift.BeginAnimation(TranslateTransform.YProperty, null);
+        hostLift.Y = 0;
+        configHost.IsHitTestVisible = true;
+        ResetLibraryBodyVisuals(show: false);
+
+        // 只留当前页；把 host 上正在进行的那部分透明度 / 位移并进当前页。
+        for (int i = configHost.Children.Count - 1; i >= 0; i--)
         {
-            AnimateConfigPageIn();
-        }
-        else
-        {
-            libraryHeader.Visibility = Visibility.Collapsed;
-            libraryContent.Visibility = Visibility.Collapsed;
-        }
-
-        if (kind == ConfigPageKind.Hotkeys)
-            Dispatcher.BeginInvoke(new Action(() =>
+            if (configHost.Children[i] is not FrameworkElement child) continue;
+            if (!ReferenceEquals(child, oldView))
             {
-                if (ReferenceEquals(_configView, view)) view.Focus();
-            }), DispatcherPriority.Loaded);
+                configHost.Children.RemoveAt(i);
+                continue;
+            }
+            double childAlpha = Math.Clamp(child.Opacity, 0, 1);
+            var childLift = EnsureLift(child);
+            double childY = childLift.Y;
+            child.BeginAnimation(OpacityProperty, null);
+            childLift.BeginAnimation(TranslateTransform.YProperty, null);
+            child.Opacity = Math.Clamp(hostAlpha * childAlpha, 0, 1);
+            childLift.Y = hostY + childY;
+        }
+
+        _configView = null;
+        _configPage = null;
+        ReleaseConfigHotkeys();
+        return oldView;
+    }
+
+    /// <summary>
+    /// 设置页 → 设置页：旧页 150ms 淡出，新页 55ms 后开始 200ms 淡入并上浮归位。
+    /// 逻辑上已经切到新页，仅视觉上把旧页多留一会儿。
+    /// </summary>
+    private void AnimateConfigPageSwitch(UserControl oldView, UserControl newView)
+    {
+        int gen = ++_configAnimGen;
+        configHost.IsHitTestVisible = false;
+
+        var outEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var outDur = new Duration(TimeSpan.FromMilliseconds(150));
+        var outAnim = new DoubleAnimation(0, outDur) { EasingFunction = outEase };
+        outAnim.Completed += (_, _) =>
+        {
+            if (gen != _configAnimGen) return;
+            if (configHost.Children.Contains(oldView)) configHost.Children.Remove(oldView);
+        };
+        oldView.BeginAnimation(OpacityProperty, outAnim);
+
+        var delay = TimeSpan.FromMilliseconds(55);
+        var inDur = new Duration(TimeSpan.FromMilliseconds(200));
+        var inEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var fadeIn = new DoubleAnimation(1, inDur)
+        {
+            EasingFunction = inEase,
+            BeginTime = delay,
+        };
+        fadeIn.Completed += (_, _) =>
+        {
+            if (gen != _configAnimGen) return;
+            newView.BeginAnimation(OpacityProperty, null);
+            newView.Opacity = 1;
+            var newLift = EnsureLift(newView);
+            newLift.BeginAnimation(TranslateTransform.YProperty, null);
+            newLift.Y = 0;
+            configHost.BeginAnimation(OpacityProperty, null);
+            configHost.Opacity = 1;
+            configHost.IsHitTestVisible = true;
+            if (configHost.Children.Contains(oldView)) configHost.Children.Remove(oldView);
+        };
+        newView.BeginAnimation(OpacityProperty, fadeIn);
+        var liftIn = new DoubleAnimation(0, inDur)
+        {
+            EasingFunction = inEase,
+            BeginTime = delay,
+        };
+        EnsureLift(newView).BeginAnimation(TranslateTransform.YProperty, liftIn);
+    }
+
+    /// <summary>关闭 / 被播放页接管时，把子页面上进行中的淡入淡出停在当前值，让整块一起消失。</summary>
+    private void FreezeConfigPageChildAnimations()
+    {
+        foreach (var item in configHost.Children)
+        {
+            if (item is not FrameworkElement child) continue;
+            double alpha = Math.Clamp(child.Opacity, 0, 1);
+            child.BeginAnimation(OpacityProperty, null);
+            child.Opacity = alpha;
+            var lift = EnsureLift(child);
+            double y = lift.Y;
+            lift.BeginAnimation(TranslateTransform.YProperty, null);
+            lift.Y = y;
+        }
     }
 
     /// <summary>
@@ -3491,6 +3631,8 @@ public partial class MainWindow : Window
         configHost.IsHitTestVisible = false;
         ReleaseConfigHotkeys();
         UpdateConfigNav();
+        // 设置页之间切换还没播完就被关掉时，冻结子页面的透明度，让它们跟整块一起淡出。
+        FreezeConfigPageChildAnimations();
 
         // Clear any stale animation residue so the fade starts from an exact state.
         configHost.BeginAnimation(OpacityProperty, null);
@@ -3612,6 +3754,7 @@ public partial class MainWindow : Window
         configLift.BeginAnimation(TranslateTransform.YProperty, null);
         configLift.Y = 0;
         configHost.IsHitTestVisible = false;
+        FreezeConfigPageChildAnimations();
         ResetLibraryBodyVisuals(show: false);
         _configDeferredForPlayer = true;
         UpdateConfigNav();

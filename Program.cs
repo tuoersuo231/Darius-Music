@@ -6861,6 +6861,24 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             Console.WriteLine($"home config saved: {midPath} / {endPath}");
         }
 
+        if (args.Contains("--glass-config-switch"))
+        {
+            main.DebugSwitchConfigPageAnimated();
+            PumpFrames(70);
+            string midPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-switch-mid.png");
+            Save(main, midPath);
+            Console.WriteLine("config→config mid: " + main.DebugConfigTransitionState());
+            PumpFrames(500);
+            Console.WriteLine("config→config end: " + main.DebugConfigTransitionState());
+            string endPath = Path.Combine(
+                Path.GetDirectoryName(path) ?? ".",
+                Path.GetFileNameWithoutExtension(path) + "-switch-end.png");
+            Save(main, endPath);
+            Console.WriteLine($"config switch saved: {midPath} / {endPath}");
+        }
+
         if (args.Contains("--glass-config-home"))
         {
             main.DebugCloseConfigPageAnimated();
