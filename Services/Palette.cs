@@ -67,6 +67,16 @@ public static class Palette
     public static bool SurfaceEnabled(string hex) =>
         SurfaceAlpha(Normalize(hex, DefaultSurface)) != 0;
 
+    /// <summary>
+    /// Effective alpha of the background-colour layer: 0 in 透明 mode, otherwise
+    /// <c>SurfaceOpacity</c> (0..100%). Used both by the palette and by the window-chrome decision
+    /// (any alpha below 255 needs a layered window so the desktop can show through when there is no cover).
+    /// </summary>
+    public static byte PlateAlpha(string hex, double surfaceOpacity) =>
+        SurfaceEnabled(hex)
+            ? (byte)Math.Round(255 * Math.Clamp(surfaceOpacity, 0, 100) / 100.0)
+            : (byte)0;
+
     public static string Hex(Color color) => $"{color.R:X2}{color.G:X2}{color.B:X2}";
 
     /// <summary>Perceptual (0..1) luminance of one colour — the same scale <see cref="BackdropLuminance"/>
@@ -130,8 +140,6 @@ public static class Palette
 
         string normalizedSurface = Normalize(surfaceHex, DefaultSurface);
         var seed = Parse(normalizedSurface);
-        byte surfaceAlpha = SurfaceAlpha(normalizedSurface);
-        bool surfaceEnabled = surfaceAlpha != 0;
         RgbToHsl(seed, out var hue, out var sat, out var seedLum);
         // A pick from the corner of the square is "black", not "black green": only colours with no
         // measurable channel at all are forced neutral, so a dark red keeps its red.
@@ -179,9 +187,7 @@ public static class Palette
         // "00RRGGBB" = 透明 background colour: paint no tint at all. Once a colour is enabled, its
         // opacity comes from its own slider (default 100), independent of 封面不透明度 / 封面磨砂.
         // A photo no longer silently drops the colour to 0xDA; the user can dial that in themselves.
-        byte plate = surfaceEnabled
-            ? (byte)Math.Round(255 * Math.Clamp(surfaceOpacity, 0, 100) / 100.0)
-            : (byte)0;
+        byte plate = PlateAlpha(normalizedSurface, surfaceOpacity);
         // 频谱位于背景色和 UI 之间，不再需要面板为它让透明；这个上限留作兼容旧调用。
         if (maxPlate < plate) plate = maxPlate;
         _ = glassy;

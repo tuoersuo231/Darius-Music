@@ -64,9 +64,10 @@ public partial class MainWindow : Window
 
         // 旧版「背景色=透明」才需要分层窗口。新的应用内玻璃界面（GlassUi）明确不采样桌面、
         // 不做窗口级透明，主窗口始终是普通窗口；背景封面只在程序自己的窗口内显示。
-        // 只有背景色处于「透明」(00RRGGBB) 时才走旧的分层窗口；背景色启用后即使不透明度 < 100
-        // 也仍是普通窗口，由背景色的不透明度滑块控制面板透出，不再用 alpha 字节顺带决定窗口形态。
-        _glassMode = !_settings.GlassUi && !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
+        // 只要背景色层最终 alpha < 255（透明模式，或背景色不透明度 < 100%），就必须用分层窗口，
+        // 否则没有封面时窗口底部仍是实色，背景不透明度拉低也看不见桌面。
+        _glassMode = !_settings.GlassUi && Services.Palette.PlateAlpha(
+            _settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
         if (_glassMode) EnterGlassMode();
         else EnableFramelessWindow();
 
@@ -4047,7 +4048,7 @@ public partial class MainWindow : Window
         if (double.IsNaN(_surfaceOpacityApplied) ||
             Math.Abs(settings.SurfaceOpacity - _surfaceOpacityApplied) > 0.01)
             ApplySurfaceOpacity();
-        // 封面磨砂 + 背景色磨砂合成同一个模糊半径；任一滑条改变都要重落到 themeImage.Effect。
+        // 封面磨砂 + 背景色磨砂合成同一个模糊半径；任一滑条改变都要重落到背景模糊层。
         if (Math.Abs(EffectiveBackdropBlur() - _themeBlurApplied) > 0.01) ApplyThemeBlur();
         ApplyThemeBackdrop();
         UpdateOverlayForFocus();
@@ -4058,13 +4059,17 @@ public partial class MainWindow : Window
     private double _themeOpacityApplied = double.NaN;
     private double _surfaceOpacityApplied = double.NaN;
 
-    /// <summary>模糊半径：封面自己的磨砂 + 背景色层透出封面时追加的磨砂（0..60 + 0..60）。</summary>
+    /// <summary>
+    /// 模糊半径：封面自己的磨砂 + 背景色层还能透出封面时追加的磨砂。背景色不透明度 0% 时
+    /// 颜色层完全不可见，背景磨砂必须不生效；100% 时封面被完全盖住，同样不会用到背景磨砂。
+    /// </summary>
     private double EffectiveBackdropBlur()
     {
         double cover = Math.Clamp(_settings.ThemeBlur, 0, 60);
-        double surface = Services.Palette.SurfaceEnabled(_settings.ThemeSurface)
-            ? Math.Clamp(_settings.SurfaceBlur, 0, 60)
-            : 0;
+        bool colorLayerShowsBackdrop = Services.Palette.SurfaceEnabled(_settings.ThemeSurface) &&
+                                       _settings.SurfaceOpacity > 0.01 &&
+                                       _settings.SurfaceOpacity < 99.99;
+        double surface = colorLayerShowsBackdrop ? Math.Clamp(_settings.SurfaceBlur, 0, 60) : 0;
         return Math.Clamp(cover + surface, 0, 120);
     }
 
@@ -4084,7 +4089,12 @@ public partial class MainWindow : Window
         Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, 0xFF, glassUi,
             _settings.SurfaceOpacity);
         _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
-        if (!_seeThrough) Background = (Brush)FindResource("WindowWashBrush");
+        // 分层窗口下背景色 alpha 降下来要立刻露出桌面；普通窗口只能等界面安排的重启。
+        bool wantSeeThrough = Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
+        _seeThrough = wantSeeThrough && _glassMode;
+        Background = _seeThrough
+            ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))
+            : (Brush)FindResource("WindowWashBrush");
         UpdateConfigNav();
         UpdatePictureInk();
     }
@@ -4143,46 +4153,32 @@ public partial class MainWindow : Window
             bitmap != null ? BackdropLumForPalette(bitmap) : double.NaN);
     }
 
-    /// <summary>封面磨砂（加上背景色磨砂）落到 themeImage.Effect。只改一个 Effect，不重跑配色。</summary>
+    /// <summary>封面磨砂（加上背景色磨砂）落到背景的模糊层；只改 Effect / overscan 贴图，不重跑配色。</summary>
     private void ApplyThemeBlur()
     {
         double blur = EffectiveBackdropBlur();
         if (Math.Abs(blur - _themeBlurApplied) < 0.01) return;
         _themeBlurApplied = blur;
-        themeImage.Effect = blur > 0.5
-            ? new System.Windows.Media.Effects.BlurEffect
-            {
-                Radius = blur,
-                RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance,
-            }
-            : null;
         ApplyThemeImageGeometry(blur);
     }
 
     /// <summary>
-    /// The window backdrop is a "fill and crop" picture, so the picture has to be centred and bled
-    /// past the window edges. It used to be laid out at the window's top-left corner: the window then
-    /// showed the artwork's top-left corner instead of its middle, which put the thin light border
-    /// baked into the cover file exactly on the window's top edge — a bright strip that faded out
-    /// over the blur radius (user report: 窗口上方有一个颜色渐变). The bleed also keeps the blur's own
-    /// edge fade (the blur samples outside the picture, so its outermost pixels turn transparent)
-    /// outside the visible area, so the top edge is just picture.
+    /// The window backdrop is a "fill and crop" picture. The central framing must stay identical no
+    /// matter what the blur radius is; the blur pass uses a centre tile plus FlipXY mirrored tiles
+    /// as an overscan ring (themeBlurFill), so WPF's blur edge fade never reaches the visible window
+    /// edges and the picture is not zoomed by the padding. With blur = 0 the normal Image is shown.
     /// </summary>
     private void ApplyThemeImageGeometry(double blur)
     {
         // On the first custom backdrop image this can be called before the blur field is known
         // (NaN). Math.Max(16, NaN) is NaN, and a NaN Margin is rejected as "Auto" by WPF.
         if (double.IsNaN(blur) || double.IsInfinity(blur)) blur = 0;
-        double pad = Math.Max(16, blur * 2 + 16);
-        var margin = new Thickness(-pad);
-        if (themeImage.Margin != margin) themeImage.Margin = margin;
-        // The negative margin exists so that the blur's own edge fade (it samples outside the picture,
-        // so the outermost pixels turn transparent) lands outside the window. UniformToFill then had to
-        // scale the picture up to fill that padded box — which is why 背景磨砂 also *zoomed* the image.
-        // Size the image at the window's own cover scale and let the extra ring show more of the source
-        // instead of a magnified crop, so the framing no longer changes with the blur radius.
         if (themeImage.Source is not BitmapSource bmp || bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0)
         {
+            themeBlurFill.Visibility = Visibility.Collapsed;
+            themeBlurFill.Fill = null;
+            themeImage.Visibility = Visibility.Visible;
+            themeImage.Effect = null;
             _geomLog = "no-src";
             return;
         }
@@ -4196,22 +4192,64 @@ public partial class MainWindow : Window
             return;
         }
         // 取景统一走 BackdropBlur.CoverSize：窗口多大，就把封面放大到刚好盖满窗口。
-        // 播放页背景用的是同一个函数，所以两个页面的取景不可能再各算一套。
         var cover = Controls.BackdropBlur.CoverSize(bmp, w, h);
         double width = cover.Width, height = cover.Height;
-        // NaN != NaN: comparing a never-set Width with a number yields NaN, and NaN > 0.5 is false, so
-        // the assignment below never happened and the image stayed UniformToFill-sized (the zoom).
         bool resize = double.IsNaN(themeImage.Width) || double.IsNaN(themeImage.Height)
             || Math.Abs(themeImage.Width - width) > 0.5 || Math.Abs(themeImage.Height - height) > 0.5;
         if (resize)
         {
             themeImage.Width = width;
             themeImage.Height = height;
-            _geomLog = $"set {width:0}x{height:0} (window {w:0}x{h:0})";
         }
-        // 尺寸已经等于 cover 大小了，用 Fill 让它 1:1 铺满这个盒子；再交给 UniformToFill
-        // 只会被布局槽二次裁切（负边距那层盒子比窗口大），取景就又飘了。
         if (themeImage.Stretch != Stretch.Fill) themeImage.Stretch = Stretch.Fill;
+        themeImage.Margin = new Thickness(0);
+
+        if (blur <= 0.5)
+        {
+            themeBlurFill.Visibility = Visibility.Collapsed;
+            themeBlurFill.Fill = null;
+            themeBlurFill.Effect = null;
+            themeImage.Visibility = Visibility.Visible;
+            themeImage.Effect = null;
+            _geomLog = $"sharp {width:0}x{height:0} (window {w:0}x{h:0})";
+            return;
+        }
+
+        // The BlurEffect fades to transparent towards its own bitmap edge; a window-sized image
+        // therefore leaves a soft vertical gradient at the left/right window edges (worse with larger
+        // radii). Instead of scaling the picture up, tile the *same* centre crop with FlipXY outside
+        // the window: the visible tile has exactly the old framing, and the blur samples a mirrored
+        // continuation instead of transparent pixels. A centre tile of w×h sits exactly over the
+        // window (offset = pad inside the oversized rectangle).
+        double pad = Math.Max(24, blur * 3 + 24);
+        double cropW = Math.Min(1.0, w / Math.Max(1, width));
+        double cropH = Math.Min(1.0, h / Math.Max(1, height));
+        var viewbox = new Rect((1 - cropW) / 2, (1 - cropH) / 2, cropW, cropH);
+        var brush = new ImageBrush(bmp)
+        {
+            ViewboxUnits = BrushMappingMode.RelativeToBoundingBox,
+            Viewbox = viewbox,
+            Stretch = Stretch.Fill,
+            TileMode = TileMode.FlipXY,
+            ViewportUnits = BrushMappingMode.Absolute,
+            Viewport = new Rect(pad, pad, w, h),
+            AlignmentX = AlignmentX.Left,
+            AlignmentY = AlignmentY.Top,
+        };
+        brush.Freeze();
+        themeBlurFill.Fill = brush;
+        themeBlurFill.Width = w + pad * 2;
+        themeBlurFill.Height = h + pad * 2;
+        themeBlurFill.Margin = new Thickness(0);
+        themeBlurFill.Effect = new System.Windows.Media.Effects.BlurEffect
+        {
+            Radius = blur,
+            RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance,
+        };
+        themeBlurFill.Visibility = Visibility.Visible;
+        themeImage.Visibility = Visibility.Collapsed;
+        themeImage.Effect = null;
+        _geomLog = $"blur tile {w:0}x{h:0} pad={pad:0}";
     }
 
     private string _geomLog = "";
@@ -4242,7 +4280,8 @@ public partial class MainWindow : Window
             _themeImagePath = null;
             SetThemeImage(_player.Current?.Cover);
         }
-        else if (path != _themeImagePath)
+        else if (path != _themeImagePath ||
+                 (path.Length == 0 && (themeImage.Source != null || _themeCover != null)))
         {
             _themeImagePath = path;
             SetThemeImage(path.Length == 0 ? null : LoadBitmap(path));
@@ -4251,17 +4290,17 @@ public partial class MainWindow : Window
         Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, 0xFF, glassUi,
             _settings.SurfaceOpacity);
         _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
-        // 背景色选「透明」（8 位 AARRGGBB，alpha=00）时窗口必须是分层窗口才真的透过去看得到下层应用；
-        // 这个属性只能在窗口创建前决定，所以切换要重启。若现在还不是玻璃窗口，这里先不透明，
-        // 并给一句提示（见下面的 toast）。背景色启用后，不透明度 < 100 仍是普通窗口。
-        bool wantSeeThrough = !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
+        // 背景色层 alpha < 255（透明模式，或背景色不透明度 < 100%）时窗口必须是分层窗口，才能在没有
+        // 封面时真的看到桌面；这个属性只能在窗口创建前决定，所以模式变化要重启。若现在还不是分层
+        // 窗口，这里先不透明，并给一句提示（界面里改不透明度会自动安排重启）。
+        bool wantSeeThrough = Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
         _seeThrough = wantSeeThrough && _glassMode;
         // Same 1/255 trick as in the constructor: 0 would make the whole window click-through.
         Background = _seeThrough
             ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))
             : (Brush)FindResource("WindowWashBrush");
         if (wantSeeThrough && !_glassMode && !glassUi)
-            ShowToast("透明背景需要重启后生效");
+            ShowToast("透明/半透明背景需要重启后生效");
         // The nav chip and the toolbar keep brush instances, not bindings, so they have to be handed
         // the new palette by hand or they would stay on the colour they were built with.
         UpdateConfigNav();
@@ -4279,13 +4318,6 @@ public partial class MainWindow : Window
         UpdatePictureInk();
 
         double blur = EffectiveBackdropBlur();
-        themeImage.Effect = blur > 0.5
-            ? new System.Windows.Media.Effects.BlurEffect
-            {
-                Radius = blur,
-                RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance,
-            }
-            : null;
         ApplyThemeImageGeometry(blur);
         _themeBlurApplied = blur;
         // At OnLoaded the window has no measured size yet, so the geometry above bails out; redo it once
@@ -4373,13 +4405,14 @@ public partial class MainWindow : Window
     /// that difference is what hid the 背景磨砂 slider doing nothing.</summary>
     internal void DebugApplySettings() => ApplySettings(_settings);
 
-    /// <summary>QA: what the backdrop image's effect actually is.</summary>
-    internal string DebugThemeEffect() => themeImage.Effect switch
-    {
-        System.Windows.Media.Effects.BlurEffect b => $"blur r={b.Radius:0.##}",
-        null => "none",
-        _ => "other",
-    };
+    /// <summary>QA: what the active backdrop image's effect actually is.</summary>
+    internal string DebugThemeEffect() =>
+        (themeBlurFill.Visibility == Visibility.Visible ? themeBlurFill.Effect : themeImage.Effect) switch
+        {
+            System.Windows.Media.Effects.BlurEffect b => $"blur r={b.Radius:0.##}",
+            null => "none",
+            _ => "other",
+        };
 
     /// <summary>QA: render the backdrop image on its own (effect included) so a blur radius can be
     /// measured in pixels, without whatever the window paints on top of it.</summary>

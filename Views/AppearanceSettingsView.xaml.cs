@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using CurrentLyrics.Services;
 
 namespace CurrentLyrics.Views;
@@ -36,6 +37,8 @@ public partial class AppearanceSettingsView : UserControl
     /// <summary>True while the app is restarting after a GlassUi / transparent-window mode change.</summary>
     internal static bool DebugNoRestart;
     private bool _restarting;
+    private DispatcherTimer? _chromeRestartTimer;
+    private string _pendingChromeRestartMessage = "正在重启以应用背景…";
 
     public AppearanceSettingsView(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null,
         Action? onBackdrop = null)
@@ -53,6 +56,9 @@ public partial class AppearanceSettingsView : UserControl
             if (_initializing) return;
             txtSurfaceOpacity.Text = $"{e.NewValue:0}%";
             Apply(s => s.SurfaceOpacity = Math.Round(e.NewValue));
+            // Layer transparency is decided when the window is created. 100% -> 半透明 needs
+            // AllowsTransparency; wait until the user stops dragging, then restart once.
+            ScheduleChromeRestart("正在重启以应用半透明背景…");
         };
         sldSurfaceBlur.ValueChanged += (_, e) =>
         {
@@ -115,6 +121,7 @@ public partial class AppearanceSettingsView : UserControl
         txtUpdateFeed.Text = Services.UpdateService.ResolveFeed(_settings.UpdateFeed);
         LoadFromSettings();
         _initializing = false;
+        Unloaded += (_, _) => _chromeRestartTimer?.Stop();
     }
 
     /// <summary>The page host shows its own close affordance; the legacy window keeps its title-bar ×.</summary>
@@ -195,9 +202,12 @@ public partial class AppearanceSettingsView : UserControl
         RestartIfChromeChanged();
     }
 
-    /// <summary>当前设置是不是「透明背景」（背景色 alpha=00；不透明度低于 100 不算透明模式）。</summary>
-    private bool WantsTransparent =>
-        !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
+    /// <summary>
+    /// 背景色层最终 alpha &lt; 255（透明模式，或背景色不透明度低于 100%）时，主窗口需要分层窗口
+    /// 才能在没有封面时看到桌面。
+    /// </summary>
+    private bool WantsLayeredBackground =>
+        Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
 
     /// <summary>The main window, whether this view is inside the old window wrapper or the new page host.</summary>
     private MainWindow? OwnerMain
@@ -216,11 +226,28 @@ public partial class AppearanceSettingsView : UserControl
     /// 透明背景要求窗口是分层窗口（AllowsTransparency + 无边框），而这只能在窗口创建前决定。
     /// 玻璃 UI 模式使用普通窗口，不使用透明背景，所以该模式下不触发这条重启路径。
     /// </summary>
-    private void RestartIfChromeChanged()
+    private void RestartIfChromeChanged(string message = "正在重启以应用透明背景…")
     {
         if (_settings.GlassUi) return;
-        if (!WantsTransparent || WindowIsGlass) return;
-        RestartProcess("正在重启以应用透明背景…");
+        if (!WantsLayeredBackground || WindowIsGlass) return;
+        RestartProcess(message);
+    }
+
+    /// <summary>滑块拖动结束约 0.7 秒后，只在当前窗口形态确实需要切换时重启一次。</summary>
+    private void ScheduleChromeRestart(string message)
+    {
+        _pendingChromeRestartMessage = message;
+        if (_chromeRestartTimer == null)
+        {
+            _chromeRestartTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+            _chromeRestartTimer.Tick += (_, _) =>
+            {
+                _chromeRestartTimer?.Stop();
+                RestartIfChromeChanged(_pendingChromeRestartMessage);
+            };
+        }
+        _chromeRestartTimer.Stop();
+        _chromeRestartTimer.Start();
     }
 
     /// <summary>玻璃 UI 开关切换后需要重启，让主窗口按新模式创建。</summary>
@@ -573,10 +600,10 @@ public partial class AppearanceSettingsView : UserControl
         RestartIfChromeChanged();
     }
 
-    /// <summary>QA: 这次切换要不要重开窗口（只有「要透明但不是玻璃窗口」才需要）。</summary>
+    /// <summary>QA: 这次切换要不要重开窗口（只有「需要分层背景但当前不是分层窗口」才需要）。</summary>
     internal string DebugChromePlan =>
-        $"wants={WantsTransparent} glass={WindowIsGlass} restart={WantsTransparent && !WindowIsGlass} " +
-        $"surface={_settings.ThemeSurface} hint='{txtSurfaceHint.Text}'";
+        $"wantsLayered={WantsLayeredBackground} glass={WindowIsGlass} restart={WantsLayeredBackground && !WindowIsGlass} " +
+        $"surface={_settings.ThemeSurface} surfaceOpacity={_settings.SurfaceOpacity:0} hint='{txtSurfaceHint.Text}'";
 
     /// <summary>这一排现在长什么样：chip 数量（含透明）、颜色顺序、设置里记的常用色。</summary>
     internal string DebugPresets
