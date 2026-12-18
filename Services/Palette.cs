@@ -12,7 +12,8 @@ namespace CurrentLyrics.Services;
 public static class Palette
 {
     public const string DefaultAccent = "4C8DFF";
-    public const string DefaultSurface = "E8EEF8";
+    /// <summary>Default 背景色: transparent (00 alpha) with the pale blue-grey seed E0ECF3.</summary>
+    public const string DefaultSurface = "00E0ECF3";
 
     /// <summary>Presets offered in the settings window.</summary>
     public static readonly (string Hex, string Name)[] Accents =
@@ -32,9 +33,10 @@ public static class Palette
     public const string CoverToken = "@cover";
 
     /// <summary>
-    /// Six hex digits = an opaque colour. Eight = AARRGGBB, where the alpha is how much of that colour
-    /// the panels paint over the cover image: "00RRGGBB" is the 背景色 = 透明 option (the picture shows
-    /// through the side bar and the cards).
+    /// Six hex digits = an opaque colour. Eight = AARRGGBB. Alpha 00 means 背景色 = 透明 (the picture
+    /// shows through the side bar and the cards, and the window may become layered); any other alpha
+    /// means the background colour is enabled. How much of it is painted is controlled separately by
+    /// <c>SurfaceOpacity</c>, so this byte no longer doubles as the panel opacity.
     /// </summary>
     public static string Normalize(string hex, string fallback)
     {
@@ -60,6 +62,10 @@ public static class Palette
     public static byte SurfaceAlpha(string hex) => hex.Length == 8
         ? Convert.ToByte(hex[..2], 16)
         : (byte)0xFF;
+
+    /// <summary>True unless the background colour is in the "透明" (00RRGGBB) state.</summary>
+    public static bool SurfaceEnabled(string hex) =>
+        SurfaceAlpha(Normalize(hex, DefaultSurface)) != 0;
 
     public static string Hex(Color color) => $"{color.R:X2}{color.G:X2}{color.B:X2}";
 
@@ -116,14 +122,16 @@ public static class Palette
     /// carried by the side bar and the top band instead of bleeding into every panel.
     /// </summary>
     public static byte Apply(string accentHex, string surfaceHex, bool glassy = false, byte maxPlate = 0xFF,
-                             bool glassUi = false)
+                             bool glassUi = false, double surfaceOpacity = 100)
     {
         ApplyCount++;
         var resources = Application.Current?.Resources;
         if (resources == null) return 0;
 
-        var seed = Parse(Normalize(surfaceHex, DefaultSurface));
-        byte surfaceAlpha = SurfaceAlpha(Normalize(surfaceHex, DefaultSurface));
+        string normalizedSurface = Normalize(surfaceHex, DefaultSurface);
+        var seed = Parse(normalizedSurface);
+        byte surfaceAlpha = SurfaceAlpha(normalizedSurface);
+        bool surfaceEnabled = surfaceAlpha != 0;
         RgbToHsl(seed, out var hue, out var sat, out var seedLum);
         // A pick from the corner of the square is "black", not "black green": only colours with no
         // measurable channel at all are forced neutral, so a dark red keeps its red.
@@ -168,12 +176,15 @@ public static class Palette
         var selected = Step(sign * 0.085f);
         var accentSoft = Step(-sign * 0.035f);
 
-        // With a photo behind the window the cards go translucent so the picture actually reads.
-        // An explicit alpha in the 背景色 (the 透明 option: "00RRGGBB") wins and is used verbatim: 00 means
-        // the window really is see-through, with no tint of our own on top.
-        byte plate = surfaceAlpha < 0xFF ? surfaceAlpha : glassy ? (byte)0xDA : (byte)0xFF;
-        // 频谱藏在壁纸和面板中间时，面板必须让一点透明出来，否则柱子一根都透不出来。
+        // "00RRGGBB" = 透明 background colour: paint no tint at all. Once a colour is enabled, its
+        // opacity comes from its own slider (default 100), independent of 封面不透明度 / 封面磨砂.
+        // A photo no longer silently drops the colour to 0xDA; the user can dial that in themselves.
+        byte plate = surfaceEnabled
+            ? (byte)Math.Round(255 * Math.Clamp(surfaceOpacity, 0, 100) / 100.0)
+            : (byte)0;
+        // 频谱不再藏在壁纸和面板之间（AlwaysOverlay），这个上限只在将来有人重新启用夹层时才会收紧。
         if (maxPlate < plate) plate = maxPlate;
+        _ = glassy;
 
         // Ink is mixed out of the face colour, so the second and third text levels keep their
         // contrast whether the panel is white, mid grey or black. This is the *application* ink: every
@@ -362,7 +373,7 @@ public static class Palette
         _ = accentLo;
     }
     /// <summary>QA: how many times the whole colour ramp was rebuilt. Dragging 背景暗度 /
-    /// 背景不透明度 must not move this (that rebuild is what made the screen flicker).</summary>
+    /// 封面不透明度 must not move this (that rebuild is what made the screen flicker).</summary>
     public static int ApplyCount { get; private set; }
 
     /// <summary>The plate alpha the last <see cref="Apply"/> used (255 = opaque panels).</summary>

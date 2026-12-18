@@ -64,8 +64,9 @@ public partial class MainWindow : Window
 
         // 旧版「背景色=透明」才需要分层窗口。新的应用内玻璃界面（GlassUi）明确不采样桌面、
         // 不做窗口级透明，主窗口始终是普通窗口；背景封面只在程序自己的窗口内显示。
-        _glassMode = !_settings.GlassUi && Services.Palette.SurfaceAlpha(
-            Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface)) < 0xFF;
+        // 只有背景色处于「透明」(00RRGGBB) 时才走旧的分层窗口；背景色启用后即使不透明度 < 100
+        // 也仍是普通窗口，由背景色的不透明度滑块控制面板透出，不再用 alpha 字节顺带决定窗口形态。
+        _glassMode = !_settings.GlassUi && !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
         if (_glassMode) EnterGlassMode();
         else EnableFramelessWindow();
 
@@ -104,11 +105,11 @@ public partial class MainWindow : Window
         // redo that geometry — otherwise the framing drifts away from the no-blur case.
         SizeChanged += (_, _) =>
         {
-            if (IsLoaded) ApplyThemeImageGeometry(Math.Clamp(_settings.ThemeBlur, 0, 60));
+            if (IsLoaded) ApplyThemeImageGeometry(EffectiveBackdropBlur());
         };
         themeBackdrop.SizeChanged += (_, _) =>
         {
-            if (IsLoaded) ApplyThemeImageGeometry(Math.Clamp(_settings.ThemeBlur, 0, 60));
+            if (IsLoaded) ApplyThemeImageGeometry(EffectiveBackdropBlur());
         };
 
         // Typing in the online view runs a server search; wait for the typing to stop so one keyword
@@ -498,7 +499,7 @@ public partial class MainWindow : Window
                     // 00RRGGBB ↔ RRGGBB：颜色本身留着，只切 alpha。
                     var surface = Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface);
                     string rgb = surface.Length == 8 ? surface.Substring(2) : surface;
-                    bool wasClear = Services.Palette.SurfaceAlpha(surface) < 0xFF;
+                    bool wasClear = !Services.Palette.SurfaceEnabled(surface);
                     _settings.ThemeSurface = wasClear ? rgb : "00" + rgb;
                     SettingsStore.Save(_settings);
                     ApplyAppearance();
@@ -3021,30 +3022,18 @@ public partial class MainWindow : Window
         $"spectrum={bottomSpectrum?.Visibility} glassButtons={_glassButtons?.Visibility.ToString() ?? "none"}";
 
     /// <summary>
-    /// 按 spectrum.json 的 Layer 决定频谱挂在哪一层：
-    /// <c>overlay</c> → 根 Grid 的最上层（ZIndex 5，播放页 10 仍在它上面），贴窗底、不参与布局；
-    /// <c>backdrop</c> → 塞进壁纸层 themeBackdrop，夹在壁纸和面板中间。
+    /// 频谱固定在界面最上层：主页/设置页里 ZIndex=5，盖住侧栏、列表和设置页（但不盖模态框），
+    /// 背景色和面板再也不会把它压在下面；播放页整页在 ZIndex=10，自带的那一份由播放页自己控制，
+    /// 因此这里仍放在它下面，不会在播放页重复出现。
     /// </summary>
     private void ApplySpectrumLayer()
     {
         if (bottomSpectrum == null) return;
-        bool backdrop = Services.SpectrumOptions.Current.IsBackdrop;
-        var host = backdrop ? (Panel)themeBackdrop : rootGrid;
-        if (ReferenceEquals(bottomSpectrum.Parent, host)) return;
         if (bottomSpectrum.Parent is Panel old) old.Children.Remove(bottomSpectrum);
         bottomSpectrum.VerticalAlignment = VerticalAlignment.Bottom;
         bottomSpectrum.HorizontalAlignment = HorizontalAlignment.Stretch;
-        if (backdrop)
-        {
-            Panel.SetZIndex(bottomSpectrum, 0);
-            themeBackdrop.Children.Add(bottomSpectrum);
-        }
-        else
-        {
-            // 11 = 在 playerPage(10) 之上：主页和播放页都要看得到。
-            Panel.SetZIndex(bottomSpectrum, 11);
-            rootGrid.Children.Add(bottomSpectrum);
-        }
+        Panel.SetZIndex(bottomSpectrum, 5);
+        rootGrid.Children.Add(bottomSpectrum);
     }
 
     /// <summary>QA：背景暗度，走和界面外观滑块同一条路（ApplySettings）。</summary>
@@ -4045,7 +4034,7 @@ public partial class MainWindow : Window
         _nowPlayingView?.RefreshFromSettings();
         // The 下载与存储 window edits the cookie/quality too, so the API client has to follow it.
         ApplyNeteaseSettings();
-        // 背景不透明度 / 背景暗度**不在签名里**：它们只改一层 alpha。放进签名的话拖一下就要重跑整套
+        // 封面不透明度 / 背景暗度**不在签名里**：它们只改一层 alpha。放进签名的话拖一下就要重跑整套
         // 配色（换 Background、换全部画刷、重写图片尺寸），分层窗口每帧重画整块屏幕 —— 用户看到的
         // 就是「调背景暗度时整个屏幕在闪」。这两个值走下面的 ApplyThemeBackdrop()。
         string signature = $"{settings.ThemeImage}|{settings.ThemeAccent}|{settings.ThemeSurface}|{Services.SpectrumOptions.Global.Layer}|{Services.SpectrumOptions.Global.PanelSeeThrough}";
@@ -4054,9 +4043,12 @@ public partial class MainWindow : Window
             _themeSignature = signature;
             ApplyAppearance();
         }
-        // 背景磨砂不在上面那个签名里（重排配色不需要跟着重跑），但它只能靠 ApplyAppearance 落到
-        // themeImage.Effect 上 —— 以前这里什么都不做，所以磨砂滑块拖到底也没反应。
-        if (Math.Abs(settings.ThemeBlur - _themeBlurApplied) > 0.01) ApplyThemeBlur();
+        // 背景色自己的不透明度不需要重排图片和配色几何；只重刷 palette 里的面板 alpha。
+        if (double.IsNaN(_surfaceOpacityApplied) ||
+            Math.Abs(settings.SurfaceOpacity - _surfaceOpacityApplied) > 0.01)
+            ApplySurfaceOpacity();
+        // 封面磨砂 + 背景色磨砂合成同一个模糊半径；任一滑条改变都要重落到 themeImage.Effect。
+        if (Math.Abs(EffectiveBackdropBlur() - _themeBlurApplied) > 0.01) ApplyThemeBlur();
         ApplyThemeBackdrop();
         UpdateOverlayForFocus();
     }
@@ -4064,9 +4056,41 @@ public partial class MainWindow : Window
     private double _themeBlurApplied = double.NaN;
     private double _themeScrimApplied = double.NaN;
     private double _themeOpacityApplied = double.NaN;
+    private double _surfaceOpacityApplied = double.NaN;
+
+    /// <summary>模糊半径：封面自己的磨砂 + 背景色层透出封面时追加的磨砂（0..60 + 0..60）。</summary>
+    private double EffectiveBackdropBlur()
+    {
+        double cover = Math.Clamp(_settings.ThemeBlur, 0, 60);
+        double surface = Services.Palette.SurfaceEnabled(_settings.ThemeSurface)
+            ? Math.Clamp(_settings.SurfaceBlur, 0, 60)
+            : 0;
+        return Math.Clamp(cover + surface, 0, 120);
+    }
 
     /// <summary>
-    /// 背景不透明度 + 背景暗度：只动两层 alpha，再顺手复核一次文字颜色。拖动时每帧都走这里，
+    /// 背景色不透明度变了，只重刷 palette 里那组面板 brush 的 alpha；不重新加载图片、不重算几何，
+    /// 所以拖动该滑块比整套 ApplyAppearance 轻得多。
+    /// </summary>
+    private void ApplySurfaceOpacity()
+    {
+        bool glassUi = _settings.GlassUi;
+        string raw = (_settings.ThemeImage ?? "").Trim();
+        bool coverMode = _coverBackdropOverride ||
+                         string.Equals(raw, Services.Palette.CoverToken, StringComparison.OrdinalIgnoreCase) ||
+                         (glassUi && raw.Length == 0);
+        string path = !coverMode && raw.Length > 0 && System.IO.File.Exists(raw) ? raw : "";
+        bool photo = coverMode || path.Length > 0;
+        Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, 0xFF, glassUi,
+            _settings.SurfaceOpacity);
+        _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
+        if (!_seeThrough) Background = (Brush)FindResource("WindowWashBrush");
+        UpdateConfigNav();
+        UpdatePictureInk();
+    }
+
+    /// <summary>
+    /// 封面不透明度 + 背景暗度：只动两层 alpha，再顺手复核一次文字颜色。拖动时每帧都走这里，
     /// 成本是两次属性赋值，不会碰到配色表和窗口 Background。
     /// </summary>
     internal void ApplyThemeBackdrop()
@@ -4119,11 +4143,10 @@ public partial class MainWindow : Window
             bitmap != null ? BackdropLumForPalette(bitmap) : double.NaN);
     }
 
-    /// <summary>Frosting of the backdrop image, 0..60 px. Cheap on its own: only the blurred element's
-    /// effect changes, so a slider drag does not re-run the palette.</summary>
+    /// <summary>封面磨砂（加上背景色磨砂）落到 themeImage.Effect。只改一个 Effect，不重跑配色。</summary>
     private void ApplyThemeBlur()
     {
-        double blur = Math.Clamp(_settings.ThemeBlur, 0, 60);
+        double blur = EffectiveBackdropBlur();
         if (Math.Abs(blur - _themeBlurApplied) < 0.01) return;
         _themeBlurApplied = blur;
         themeImage.Effect = blur > 0.5
@@ -4224,20 +4247,14 @@ public partial class MainWindow : Window
             _themeImagePath = path;
             SetThemeImage(path.Length == 0 ? null : LoadBitmap(path));
         }
-        // 频谱永远夹在壁纸和面板之间（1.3.17）：不许挡 UI，也不看背景色/背景图。被挡住时靠「面板透出」让出透明。
-        // 频谱在壁纸层时，面板必须让出透明，否则柱子一根都透不出来（0..80 由「面板透出」控制）。
-        byte cap = 0xFF;
-        if (Services.SpectrumOptions.Current.IsBackdrop)
-        {
-            int see = Math.Clamp(Services.SpectrumOptions.Global.PanelSeeThrough, 0, 80);
-            cap = (byte)Math.Round(255.0 * (100 - see) / 100.0);
-        }
-        Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, cap, glassUi);
+        // 频谱已固定浮在界面之上，不再夹在壁纸和面板之间，所以面板不再为它让出透明。
+        Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, 0xFF, glassUi,
+            _settings.SurfaceOpacity);
+        _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
         // 背景色选「透明」（8 位 AARRGGBB，alpha=00）时窗口必须是分层窗口才真的透过去看得到下层应用；
         // 这个属性只能在窗口创建前决定，所以切换要重启。若现在还不是玻璃窗口，这里先不透明，
-        // 并给一句提示（见下面的 toast）。
-        bool wantSeeThrough = Services.Palette.SurfaceAlpha(
-            Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface)) < 0xFF;
+        // 并给一句提示（见下面的 toast）。背景色启用后，不透明度 < 100 仍是普通窗口。
+        bool wantSeeThrough = !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
         _seeThrough = wantSeeThrough && _glassMode;
         // Same 1/255 trick as in the constructor: 0 would make the whole window click-through.
         Background = _seeThrough
@@ -4261,7 +4278,7 @@ public partial class MainWindow : Window
         // 文字颜色只在这一个窗口里改：其他窗口（设置/频谱/菜单）自己画浅色面板，跟着 背景色 才对。
         UpdatePictureInk();
 
-        double blur = Math.Clamp(_settings.ThemeBlur, 0, 60);
+        double blur = EffectiveBackdropBlur();
         themeImage.Effect = blur > 0.5
             ? new System.Windows.Media.Effects.BlurEffect
             {
@@ -4273,13 +4290,13 @@ public partial class MainWindow : Window
         _themeBlurApplied = blur;
         // At OnLoaded the window has no measured size yet, so the geometry above bails out; redo it once
         // layout is done (this is also what makes the first frame already un-zoomed).
-        Dispatcher.BeginInvoke(new Action(() => ApplyThemeImageGeometry(Math.Clamp(_settings.ThemeBlur, 0, 60))),
+        Dispatcher.BeginInvoke(new Action(() => ApplyThemeImageGeometry(EffectiveBackdropBlur())),
             System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     /// <summary>
     /// What the panels are actually composited over when a picture is the backdrop: the photo's own
-    /// luminance, mixed with the window wash by 背景不透明度 and darkened by 背景暗度 (that scrim is a
+    /// luminance, mixed with the window wash by 封面不透明度 and darkened by 背景暗度 (that scrim is a
     /// plain black layer at <c>ThemeScrim</c>%). Passed to <see cref="Services.Palette.Apply"/> so the
     /// text can flip to white on a dark picture instead of staying on the colour-picker's ink.
     /// </summary>

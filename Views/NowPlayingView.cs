@@ -428,13 +428,12 @@ public sealed class NowPlayingView : Grid
         _ui.RenderTransform = _uiLift;
 
         _root.Children.Add(_backLayer);
-        // 频谱夹在背景和内容之间：只在 Layer=backdrop 时显示（overlay 模式下主页那个实例
-        // 本来就盖在播放页上面）。它自成一层（ZIndex 可被设置抬到歌词之上），所以不塞进上面两层。
+        // 播放页自己的频谱：由播放页的「显示频谱」开关决定，不再受旧的 backdrop/overlay 模式限制。
+        // 它自成一层，可按设置站在歌词之上或之下，所以不塞进背景/UI 两层里。
         var spectrum = new Controls.SpectrumView
         {
             VerticalAlignment = VerticalAlignment.Bottom,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            OnlyInBackdrop = true,
         };
         _spectrum = spectrum;
         spectrum.ForceOn = true;                          // 播放页这一份由它自己的开关决定

@@ -1,4 +1,4 @@
-﻿<Window x:Class="CurrentLyrics.Views.MainWindow"
+<Window x:Class="CurrentLyrics.Views.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctl="clr-namespace:CurrentLyrics.Controls"
@@ -559,7 +559,7 @@
           <!-- GlassUi 开启时，右侧内容区上方显示配置页；播放条（第 2 行）始终保留。 -->
           <Grid x:Name="configHost" Grid.Row="0" Grid.RowSpan="2" Panel.ZIndex="6"
                 Visibility="Collapsed" ClipToBounds="True"
-                Background="{DynamicResource ConfigPageScrimBrush}" />
+                Background="{DynamicResource SurfaceBrush}" />
         </Grid.Children>
       </Grid>
       <!-- 窗口最底部的装饰频谱：不参与布局（所以调高度不会顶动任何面板），

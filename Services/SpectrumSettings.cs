@@ -311,11 +311,10 @@ public static class SpectrumOptions
     public static SpectrumSettings Current { get; private set; } = Global;
 
     /// <summary>
-    /// 频谱该夹在壁纸和面板之间吗？**永远是 true**（1.3.17 起）：
-    /// 用户要求"一定要在 UI 后一层，不能挡住 UI"，并且不接受背景色/背景图影响这个选择。
-    /// 柱子被面板挡住时靠「面板透出」让面板让一点透明。
+    /// 频谱不再夹在壁纸和面板之间。固定放在界面最上层，背景色/面板不会盖住它，
+    /// 颜色也不再为了补偿背景色而做"反解"。旧的 Layer / PanelSeeThrough 字段保留仅为兼容旧设置文件。
     /// </summary>
-    public const bool Backdrop = true;
+    public const bool Backdrop = false;
 
     /// <summary>启动时读两份配置：全局 + 逐曲。</summary>
     public static void Load()

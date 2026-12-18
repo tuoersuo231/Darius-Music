@@ -48,6 +48,18 @@ public partial class AppearanceSettingsView : UserControl
 
         RebuildSurfacePresets();
 
+        sldSurfaceOpacity.ValueChanged += (_, e) =>
+        {
+            if (_initializing) return;
+            txtSurfaceOpacity.Text = $"{e.NewValue:0}%";
+            Apply(s => s.SurfaceOpacity = Math.Round(e.NewValue));
+        };
+        sldSurfaceBlur.ValueChanged += (_, e) =>
+        {
+            if (_initializing) return;
+            txtSurfaceBlur.Text = $"{e.NewValue:0} px";
+            Apply(s => s.SurfaceBlur = Math.Round(e.NewValue));
+        };
         sldThemeOpacity.ValueChanged += (_, e) =>
         {
             if (_initializing) return;
@@ -183,10 +195,9 @@ public partial class AppearanceSettingsView : UserControl
         RestartIfChromeChanged();
     }
 
-    /// <summary>当前设置是不是「透明背景」（存成 8 位、alpha=00）。</summary>
+    /// <summary>当前设置是不是「透明背景」（背景色 alpha=00；不透明度低于 100 不算透明模式）。</summary>
     private bool WantsTransparent =>
-        Services.Palette.SurfaceAlpha(
-            Services.Palette.Normalize(_settings.ThemeSurface, Services.Palette.DefaultSurface)) < 0xFF;
+        !Services.Palette.SurfaceEnabled(_settings.ThemeSurface);
 
     /// <summary>The main window, whether this view is inside the old window wrapper or the new page host.</summary>
     private MainWindow? OwnerMain
@@ -307,9 +318,13 @@ public partial class AppearanceSettingsView : UserControl
 
     private void LoadFromSettings()
     {
+        txtSurfaceOpacity.Text = $"{_settings.SurfaceOpacity:0}%";
+        txtSurfaceBlur.Text = $"{_settings.SurfaceBlur:0} px";
         txtThemeOpacity.Text = $"{_settings.ThemeOpacity:0}%";
         txtThemeBlur.Text = $"{_settings.ThemeBlur:0} px";
         txtThemeScrim.Text = $"{_settings.ThemeScrim:0}%";
+        sldSurfaceOpacity.Value = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
+        sldSurfaceBlur.Value = Math.Clamp(_settings.SurfaceBlur, 0, 60);
         sldThemeOpacity.Value = Math.Clamp(_settings.ThemeOpacity, 0, 100);
         sldThemeBlur.Value = Math.Clamp(_settings.ThemeBlur, 0, 60);
         sldThemeScrim.Value = Math.Clamp(_settings.ThemeScrim, 0, 100);
@@ -334,8 +349,17 @@ public partial class AppearanceSettingsView : UserControl
             ? (glassFallback ? "当前歌曲封面（玻璃界面）" : "当前歌曲封面")
             : image.Length == 0 ? "未设置" : Path.GetFileName(image);
 
-        // Opacity and frosting only mean something when something is behind the window.
+        // 背景色自己的不透明度 / 磨砂只在背景色启用时有用；没有封面时磨砂也没有东西可磨。
+        bool colorEnabled = Services.Palette.SurfaceEnabled(surfaceHex);
         bool hasBackdrop = cover || glassFallback || (image.Length > 0 && File.Exists(image));
+        sldSurfaceOpacity.IsEnabled = colorEnabled;
+        sldSurfaceOpacity.Opacity = colorEnabled ? 1 : 0.4;
+        txtSurfaceOpacity.Opacity = colorEnabled ? 1 : 0.4;
+        bool colorBlurUsable = colorEnabled && hasBackdrop;
+        sldSurfaceBlur.IsEnabled = colorBlurUsable;
+        sldSurfaceBlur.Opacity = colorBlurUsable ? 1 : 0.4;
+        txtSurfaceBlur.Opacity = colorBlurUsable ? 1 : 0.4;
+        // Opacity and frosting only mean something when something is behind the window.
         sldThemeOpacity.IsEnabled = hasBackdrop;
         sldThemeBlur.IsEnabled = hasBackdrop;
         sldThemeOpacity.Opacity = hasBackdrop ? 1 : 0.4;

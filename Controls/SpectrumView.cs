@@ -43,12 +43,6 @@ public sealed class SpectrumView : FrameworkElement
     private bool _running;
     private DispatcherTimer? _timer;
 
-    /// <summary>
-    /// 只在 <c>Layer=backdrop</c> 时显示。播放页里那个实例用这个标记：
-    /// overlay 模式下主页根 Grid 上的实例本来就盖在播放页上面，再来一个就重了。
-    /// </summary>
-    public bool OnlyInBackdrop { get; set; }
-
     /// <summary>诊断用：回环抓了多少字节、画出来多大、当前最大值。</summary>
     public string DebugState
     {
@@ -123,7 +117,7 @@ public sealed class SpectrumView : FrameworkElement
     {
         var options = SpectrumOptions.Current;
         _options = options;
-        bool wanted = !Suppressed && (ForceOn || options.Enabled) && (!OnlyInBackdrop || options.IsBackdrop);
+        bool wanted = !Suppressed && (ForceOn || options.Enabled);
         Visibility = wanted ? Visibility.Visible : Visibility.Collapsed;
         if (!wanted) return;
         // 设置窗口里刚勾上「启用频谱」时，服务在启动那次因为 Enabled=false 根本没开始抓音频；
@@ -131,8 +125,8 @@ public sealed class SpectrumView : FrameworkElement
         _service.Start();
         double targetHeight = Math.Max(8, options.Height);
         if (double.IsNaN(Height) || Math.Abs(Height - targetHeight) > 0.5) Height = targetHeight;
-        // 透明度不再交给控件级 Opacity：那样会连颜色一起和底色混（用户：颜色变了）。
-        // 改成画的时候按 alpha 上色、颜色先反解，见 OnRender / Unmix。
+        // 频谱现在固定浮在界面最上层，不再被面板/背景色盖住；颜色直接用频谱设置里的原色，
+        // 不再根据 SurfaceBrush 做"反解"——那种做法正是让它和背景色相融、色相跑掉的原因。
         Opacity = 1;
         InvalidateVisual();
     }
@@ -206,10 +200,8 @@ public sealed class SpectrumView : FrameworkElement
         _options = options;
         Color color = options.ResolveColor();
         double alpha = Math.Clamp(options.Opacity, 0.02, 1);
-        Color panel = PanelColor();
-        // 半透明的柱子会跟底色混，颜色就变了。这里先把颜色反解出来：
-        // 画 a 的透明度、颜色 C'，合成结果正好是 C —— 看起来"淡了"，但色相不跑。
-        Color drawn = Unmix(color, panel, alpha);
+        // 直接使用频谱自己的颜色，不按某个"底下颜色"反解。柱子浮在最上层，背景色不会再混进来。
+        Color drawn = color;
         if (_fill == null || drawn != _cachedFill || alpha != _cachedAlpha)
         {
             _cachedFill = drawn;
@@ -223,15 +215,13 @@ public sealed class SpectrumView : FrameworkElement
             _cachedGhostAlpha = ghostAlpha;
             _ghost = Freeze(Color.FromArgb((byte)Math.Round(ghostAlpha / 255.0 * alpha * 255), drawn.R, drawn.G, drawn.B));
         }
-        // 落点跟柱子用同一个透明度：以前为了"落点别糊在残影里"给它留了 0.9 的下限，
-        // 结果把整体透明度拉低时柱子淡了、小点还很扎眼（用户反馈）。
+        // 落点跟柱子用同一个透明度。
         double peakAlpha = alpha;
-        Color peakDrawn = Unmix(color, panel, peakAlpha);
-        if (_peak == null || peakDrawn != _cachedPeak || peakAlpha != _cachedPeakAlpha)
+        if (_peak == null || drawn != _cachedPeak || peakAlpha != _cachedPeakAlpha)
         {
-            _cachedPeak = peakDrawn;
+            _cachedPeak = drawn;
             _cachedPeakAlpha = peakAlpha;
-            _peak = Freeze(Color.FromArgb((byte)Math.Round(peakAlpha * 255), peakDrawn.R, peakDrawn.G, peakDrawn.B));
+            _peak = Freeze(Color.FromArgb((byte)Math.Round(peakAlpha * 255), drawn.R, drawn.G, drawn.B));
         }
 
         var fast = DebugFast ?? _service.Read();
@@ -307,26 +297,4 @@ public sealed class SpectrumView : FrameworkElement
         return brush;
     }
 
-    /// <summary>柱子底下那层是什么颜色（面板色）。用来把透明度"反解"成不透的颜色。</summary>
-    private Color PanelColor()
-    {
-        try
-        {
-            if (TryFindResource("SurfaceBrush") is SolidColorBrush brush) return brush.Color;
-        }
-        catch { }
-        return Color.FromRgb(0x0D, 0x0F, 0x14);
-    }
-
-    /// <summary>
-    /// 求 C'，使得 <c>alpha*C' + (1-alpha)*back == target</c>。
-    /// 这样柱子按 alpha 画出去，压在面板上的最终颜色还是 target 本身 —— 只是周围的字能透过来。
-    /// </summary>
-    private static Color Unmix(Color target, Color back, double alpha)
-    {
-        if (alpha >= 0.995) return target;
-        double a = Math.Max(0.02, alpha);
-        byte Mix(double t, double b) => (byte)Math.Clamp((t - (1 - a) * b) / a, 0, 255);
-        return Color.FromRgb(Mix(target.R, back.R), Mix(target.G, back.G), Mix(target.B, back.B));
-    }
 }

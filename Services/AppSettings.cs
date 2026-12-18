@@ -91,9 +91,11 @@ public sealed class AppSettings
 
     // ---- 界面外观（整个窗口共用） ----
     public string ThemeAccent { get; set; } = Palette.DefaultAccent;   // 主色
-    public string ThemeSurface { get; set; } = "00FFFFFF"; // 背景色（默认透明，色板白）
-    public double ThemeOpacity { get; set; } = 100;   // 背景不透明度 0..100
-    public double ThemeBlur { get; set; } = 15;       // 背景磨砂 0..60 px
+    public string ThemeSurface { get; set; } = "00E0ECF3"; // 背景色（默认透明；00 表示透明，RGB 决定底色和文字）
+    public double SurfaceOpacity { get; set; } = 100; // 背景色不透明度 0..100（背景色启用时生效）
+    public double SurfaceBlur { get; set; } = 0;      // 背景色磨砂（透出封面时追加的模糊）0..60 px
+    public double ThemeOpacity { get; set; } = 100;   // 封面不透明度 0..100
+    public double ThemeBlur { get; set; } = 15;       // 封面磨砂 0..60 px
     public double ThemeScrim { get; set; } = 35;      // 背景暗度 0..100（铺一层黑，越大越暗）
     public string ThemeImage { get; set; } = Palette.CoverToken; // 默认跟当前歌曲封面，空 = 不用图
 
@@ -296,6 +298,8 @@ public sealed class AppSettings
         KeyCleanUi = HotkeyText.NormalizeOrDefault(KeyCleanUi ?? "", ""),
         ThemeAccent = Palette.Normalize(ThemeAccent, Palette.DefaultAccent),
         ThemeSurface = Palette.Normalize(ThemeSurface, Palette.DefaultSurface),
+        SurfaceOpacity = Math.Clamp(SurfaceOpacity, 0, 100),
+        SurfaceBlur = Math.Clamp(SurfaceBlur, 0, 60),
         ThemeOpacity = Math.Clamp(ThemeOpacity, 0, 100),
         ThemeBlur = Math.Clamp(ThemeBlur, 0, 60),
         ThemeScrim = Math.Clamp(ThemeScrim, 0, 100),
@@ -384,10 +388,29 @@ public static class SettingsStore
         AppSettings settings;
         try
         {
-            settings = File.Exists(FilePath)
-                ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Options)
-                  ?.Normalized() ?? new AppSettings().Normalized()
+            string? raw = File.Exists(FilePath) ? File.ReadAllText(FilePath) : null;
+            // 新字段缺失说明是 1.4.18 或更早的配置。借此机会把旧默认透明白换成新的
+            // 默认底色 E0ECF3，并把过去写进背景色 alpha 的那部分不透明度迁到新字段。
+            bool legacySurface = raw != null && !raw.Contains("\"SurfaceOpacity\"", StringComparison.Ordinal);
+            settings = raw != null
+                ? JsonSerializer.Deserialize<AppSettings>(raw, Options)?.Normalized() ?? new AppSettings().Normalized()
                 : new AppSettings().Normalized();
+            if (legacySurface)
+            {
+                if (settings.ThemeSurface == "00FFFFFF")
+                {
+                    settings.ThemeSurface = "00E0ECF3";
+                }
+                else if (settings.ThemeSurface.Length == 8)
+                {
+                    byte alpha = Palette.SurfaceAlpha(settings.ThemeSurface);
+                    if (alpha > 0 && alpha < 255)
+                    {
+                        settings.SurfaceOpacity = Math.Round(alpha * 100.0 / 255.0, 2);
+                        settings.ThemeSurface = settings.ThemeSurface.Substring(2);
+                    }
+                }
+            }
         }
         catch
         {
