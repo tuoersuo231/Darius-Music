@@ -182,7 +182,7 @@ public static class Palette
         byte plate = surfaceEnabled
             ? (byte)Math.Round(255 * Math.Clamp(surfaceOpacity, 0, 100) / 100.0)
             : (byte)0;
-        // 频谱不再藏在壁纸和面板之间（AlwaysOverlay），这个上限只在将来有人重新启用夹层时才会收紧。
+        // 频谱位于背景色和 UI 之间，不再需要面板为它让透明；这个上限留作兼容旧调用。
         if (maxPlate < plate) plate = maxPlate;
         _ = glassy;
 

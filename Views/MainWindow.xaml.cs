@@ -3022,9 +3022,9 @@ public partial class MainWindow : Window
         $"spectrum={bottomSpectrum?.Visibility} glassButtons={_glassButtons?.Visibility.ToString() ?? "none"}";
 
     /// <summary>
-    /// 频谱固定在界面最上层：主页/设置页里 ZIndex=5，盖住侧栏、列表和设置页（但不盖模态框），
-    /// 背景色和面板再也不会把它压在下面；播放页整页在 ZIndex=10，自带的那一份由播放页自己控制，
-    /// 因此这里仍放在它下面，不会在播放页重复出现。
+    /// 频谱固定在「背景色之上、UI 之下」：主题封面(0) → 背景色 surfaceLayer(1) → 频谱(2)
+    /// → 侧栏/曲库/设置页(3) → 播放页(10)。因此它不会被背景色盖住，也不会挡住按钮和文字。
+    /// 播放页自带的那一份由播放页自己控制；这里在 playerPage 之下，不会和它重复。
     /// </summary>
     private void ApplySpectrumLayer()
     {
@@ -3032,7 +3032,7 @@ public partial class MainWindow : Window
         if (bottomSpectrum.Parent is Panel old) old.Children.Remove(bottomSpectrum);
         bottomSpectrum.VerticalAlignment = VerticalAlignment.Bottom;
         bottomSpectrum.HorizontalAlignment = HorizontalAlignment.Stretch;
-        Panel.SetZIndex(bottomSpectrum, 5);
+        Panel.SetZIndex(bottomSpectrum, 2);
         rootGrid.Children.Add(bottomSpectrum);
     }
 

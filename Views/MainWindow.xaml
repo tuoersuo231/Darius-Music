@@ -14,18 +14,22 @@
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
     <Grid.Children>
-      <!-- 背景层：窗口背景色 → 主题壁纸。 -->
-      <Grid x:Name="themeBackdrop" Grid.ColumnSpan="2" ClipToBounds="True" IsHitTestVisible="False">
+      <!-- 背景层：窗口背景色 → 主题壁纸。频谱夹在背景色层和 UI 之间。 -->
+      <Grid x:Name="themeBackdrop" Grid.ColumnSpan="2" Panel.ZIndex="0" ClipToBounds="True" IsHitTestVisible="False">
         <Grid.Children>
           <Image x:Name="themeImage" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" />
           <!-- 背景暗度：铺一层黑，只压壁纸，不压频谱（频谱是后加进来的）。 -->
           <Border x:Name="themeScrim" Background="#000000" Opacity="0" IsHitTestVisible="False" />
         </Grid.Children>
       </Grid>
+      <!-- 背景色放在封面之上、频谱和 UI 之下；这样频谱不会被背景色盖住，又不会挡到按钮和文字。
+           颜色与不透明度来自 SurfaceBrush（背景色启用时 alpha=SurfaceOpacity，透明模式 alpha=0）。 -->
+      <Border x:Name="surfaceLayer" Grid.ColumnSpan="2" Panel.ZIndex="1"
+              Background="{DynamicResource SurfaceBrush}" IsHitTestVisible="False" />
       <!-- No border at all: the sidebar's 1 DIP border brush is now transparent, and a Border paints its
            Background only *inside* its border, so that column was left unpainted — over a 0xDA panel it
            showed the raw cover as a 1 px bright seam down the whole window (user report: 没有覆盖的背景色线条). -->
-      <Border x:Name="sidebarLayer" Grid.Column="0" Background="{DynamicResource SidebarBrush}">
+      <Border x:Name="sidebarLayer" Grid.Column="0" Panel.ZIndex="3" Background="Transparent">
         <Border.Child>
           <Grid>
             <Grid.RowDefinitions>
@@ -221,7 +225,7 @@
           </Grid>
         </Border.Child>
       </Border>
-      <Grid x:Name="libraryLayer" Grid.Column="1">
+      <Grid x:Name="libraryLayer" Grid.Column="1" Panel.ZIndex="3">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto" />
           <RowDefinition Height="*" />
@@ -234,7 +238,7 @@
                    HeaderScrimBrush — a window-coloured gradient that turned dark towards the bottom,
                    which read as two dirty bands across the cover header whenever the artwork was
                    brighter than the palette (user report: 封面显示栏上下有深色渐变). -->
-              <Border Background="{DynamicResource CardBrush}" />
+              <Border Background="Transparent" />
               <Grid Margin="26,22,26,14">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="Auto" />
@@ -294,7 +298,7 @@
               </Grid>
             </Grid.Children>
           </Grid>
-          <Border x:Name="libraryContent" Grid.Row="1" Margin="0" CornerRadius="0" Background="{DynamicResource CardGradientBrush}">
+          <Border x:Name="libraryContent" Grid.Row="1" Margin="0" CornerRadius="0" Background="Transparent">
             <Border.Child>
               <Grid>
                 <Grid.RowDefinitions>
@@ -462,7 +466,7 @@
           </Border>
           <!-- No gap above the player bar: the 12 DIP strip used to show the raw (bright) cover
                backdrop through it, which read as a missing block under the song list. -->
-          <Border Grid.Row="2" Height="92" Margin="0" Background="{DynamicResource CardBrush}">
+          <Border Grid.Row="2" Height="92" Margin="0" Background="Transparent">
             <Border.Child>
               <Grid>
                 <Grid.Children>
@@ -559,12 +563,12 @@
           <!-- GlassUi 开启时，右侧内容区上方显示配置页；播放条（第 2 行）始终保留。 -->
           <Grid x:Name="configHost" Grid.Row="0" Grid.RowSpan="2" Panel.ZIndex="6"
                 Visibility="Collapsed" ClipToBounds="True"
-                Background="{DynamicResource SurfaceBrush}" />
+                Background="Transparent" />
         </Grid.Children>
       </Grid>
-      <!-- 窗口最底部的装饰频谱：不参与布局（所以调高度不会顶动任何面板），
-           盖在面板之上、播放页之下，且完全不吃鼠标事件。 -->
-      <ctl:SpectrumView x:Name="bottomSpectrum" Grid.ColumnSpan="2" Panel.ZIndex="11"
+      <!-- 窗口最底部的装饰频谱：不参与布局（所以调高度不会顶动任何面板）。
+           层级：封面(0) → 背景色(1) → 频谱(2) → 侧栏/内容(3) → 播放页(10)。 -->
+      <ctl:SpectrumView x:Name="bottomSpectrum" Grid.ColumnSpan="2" Panel.ZIndex="2"
                         VerticalAlignment="Bottom" HorizontalAlignment="Stretch" />
       <Grid x:Name="playerPage" Grid.ColumnSpan="2" Visibility="Collapsed" Panel.ZIndex="10" />
 

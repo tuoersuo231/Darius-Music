@@ -83,7 +83,7 @@
           </Grid>
           <controls:DragOnlySlider x:Name="sldDarkness" Style="{StaticResource ThinSlider}" Margin="0,6,0,0" />
         </StackPanel>
-        <!-- 频谱已固定在最上层，面板透出不再影响任何东西；保留控件只为兼容旧代码，界面隐藏。 -->
+        <!-- 频谱已固定在背景色之上、UI 之下，面板透出不再影响任何东西；保留控件只为兼容旧代码，界面隐藏。 -->
         <StackPanel x:Name="rowSeeThrough" Margin="0,8,0,10" Visibility="Collapsed">
           <Grid>
             <TextBlock Text="面板透出（柱子被挡住后还能看见多少）" FontSize="13" />

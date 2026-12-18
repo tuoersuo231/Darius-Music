@@ -311,8 +311,9 @@ public static class SpectrumOptions
     public static SpectrumSettings Current { get; private set; } = Global;
 
     /// <summary>
-    /// 频谱不再夹在壁纸和面板之间。固定放在界面最上层，背景色/面板不会盖住它，
-    /// 颜色也不再为了补偿背景色而做"反解"。旧的 Layer / PanelSeeThrough 字段保留仅为兼容旧设置文件。
+    /// 频谱不夹在封面和背景色之间，而是放在背景色之上、UI 之下：不会被背景色盖住，
+    /// 也不会挡住按钮和文字。颜色不再为了补偿背景色而做"反解"；旧的 Layer / PanelSeeThrough
+    /// 字段保留仅为兼容旧设置文件。
     /// </summary>
     public const bool Backdrop = false;
 

@@ -125,7 +125,7 @@ public sealed class SpectrumView : FrameworkElement
         _service.Start();
         double targetHeight = Math.Max(8, options.Height);
         if (double.IsNaN(Height) || Math.Abs(Height - targetHeight) > 0.5) Height = targetHeight;
-        // 频谱现在固定浮在界面最上层，不再被面板/背景色盖住；颜色直接用频谱设置里的原色，
+        // 频谱现在在背景色之上、UI 之下，不再被背景色盖住；颜色直接用频谱设置里的原色，
         // 不再根据 SurfaceBrush 做"反解"——那种做法正是让它和背景色相融、色相跑掉的原因。
         Opacity = 1;
         InvalidateVisual();
@@ -200,7 +200,7 @@ public sealed class SpectrumView : FrameworkElement
         _options = options;
         Color color = options.ResolveColor();
         double alpha = Math.Clamp(options.Opacity, 0.02, 1);
-        // 直接使用频谱自己的颜色，不按某个"底下颜色"反解。柱子浮在最上层，背景色不会再混进来。
+        // 直接使用频谱自己的颜色，不按某个"底下颜色"反解。柱子不会被背景色盖住，背景色也不会混进来。
         Color drawn = color;
         if (_fill == null || drawn != _cachedFill || alpha != _cachedAlpha)
         {
