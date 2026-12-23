@@ -106,7 +106,12 @@ public sealed class PlayerController : IDisposable
             StateChanged?.Invoke();
         };
         Playback.Ended += (_, _) => OnTrackEnded();
-        _clock = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+        // UI text/range bookkeeping only. Everything animated (lyrics karaoke, progress bars,
+        // spectrum) now advances on CompositionTarget.Rendering, so a 16ms tick here just woke the
+        // UI thread 60 times a second in competition with the render pass. 100ms is plenty for
+        // once-per-second labels; `PositionMs` itself is extrapolated from a Stopwatch and stays
+        // high-resolution for the frame-driven paths.
+        _clock = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
         _clock.Tick += (_, _) => Tick?.Invoke(PositionMs);
         _clock.Start();
         _mixerVolume = new AudioVolumeKeeper(settings);

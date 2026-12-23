@@ -16,16 +16,26 @@
     <Grid.Children>
       <!-- 背景层：窗口背景色 → 主题壁纸。频谱夹在背景色层和 UI 之间。 -->
       <Grid x:Name="themeBackdrop" Grid.ColumnSpan="2" Panel.ZIndex="0" ClipToBounds="True" IsHitTestVisible="False">
-        <Grid.Children>
-          <Image x:Name="themeImage" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" />
-          <!-- Overscan ring for the blurred cover: the central tile is the same window crop as
-               themeImage, while FlipXY tiles extend every edge so BlurEffect never fades to transparent
-               inside the window. Hidden when blur = 0. -->
-          <Rectangle x:Name="themeBlurFill" Visibility="Collapsed" IsHitTestVisible="False" Stretch="Fill"
-                     HorizontalAlignment="Center" VerticalAlignment="Center" />
-          <!-- 背景暗度：铺一层黑，只压壁纸，不压频谱（频谱是后加进来的）。 -->
-          <Border x:Name="themeScrim" Background="#000000" Opacity="0" IsHitTestVisible="False" />
-        </Grid.Children>
+        <!-- The backdrop (cover + blurred tile + scrim) is static while pages transition. Cache it on an
+             INNER visual, because animating/setting the cached element's own Opacity invalidates its
+             cache: themeBackdrop.Opacity is the 封面不透明度 parent, so the cache stays valid while the
+             slider moves. WPF invalidates this cache when the image/blur/scrim really change. -->
+        <Grid x:Name="themeBackdropCache">
+          <Grid.CacheMode>
+            <BitmapCache SnapsToDevicePixels="True" EnableClearType="False" RenderAtScale="1" />
+          </Grid.CacheMode>
+          <Grid.Children>
+            <Image x:Name="themeImage" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <!-- Overscan ring for the blurred cover: the central tile is the same window crop as
+                 themeImage, while FlipXY tiles extend every edge so BlurEffect never fades to transparent
+                 inside the window. Hidden when blur = 0. -->
+            <Rectangle x:Name="themeBlurFill" Visibility="Collapsed" IsHitTestVisible="False" Stretch="Fill"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       RenderOptions.BitmapScalingMode="Linear" />
+            <!-- 背景暗度：铺一层黑，只压壁纸，不压频谱（频谱是后加进来的）。 -->
+            <Border x:Name="themeScrim" Background="#000000" Opacity="0" IsHitTestVisible="False" />
+          </Grid.Children>
+        </Grid>
       </Grid>
       <!-- 背景色放在封面之上、频谱和 UI 之下；这样频谱不会被背景色盖住，又不会挡到按钮和文字。
            颜色与不透明度来自 SurfaceBrush（背景色启用时 alpha=SurfaceOpacity，透明模式 alpha=0）。 -->
@@ -252,6 +262,9 @@
                 </Grid.ColumnDefinitions>
                 <Grid.Children>
                   <Border Width="92" Height="92" CornerRadius="0,0,0,0" Background="{DynamicResource InsetBrush}" ClipToBounds="True">
+                    <Border.CacheMode>
+                      <BitmapCache SnapsToDevicePixels="True" />
+                    </Border.CacheMode>
                     <Border.Effect>
                       <DropShadowEffect Color="#FF000000" BlurRadius="22" ShadowDepth="4" Opacity="0.55" />
                     </Border.Effect>
@@ -491,6 +504,9 @@
                           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <StackPanel.Children>
                               <Border Width="54" Height="54" CornerRadius="0,0,0,0" Background="#00FFFFFF" ClipToBounds="True">
+                                <Border.CacheMode>
+                                  <BitmapCache SnapsToDevicePixels="True" />
+                                </Border.CacheMode>
                                 <Border.Effect>
                                   <DropShadowEffect Color="#FF000000" BlurRadius="16" ShadowDepth="3" Opacity="0.5" />
                                 </Border.Effect>

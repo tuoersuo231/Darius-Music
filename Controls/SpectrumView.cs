@@ -42,6 +42,9 @@ public sealed class SpectrumView : FrameworkElement
 
     private bool _running;
     private DispatcherTimer? _timer;
+    /// <summary>最后收到真正合成帧的时间（Environment.TickCount64 毫秒）。兜底定时器只在
+    /// 合成帧真的停住（离屏 QA 等）时才 InvalidateVisual，避免正常窗口里额外多出 30 次/秒的重绘。</summary>
+    private long _lastCompositionTick;
 
     /// <summary>诊断用：回环抓了多少字节、画出来多大、当前最大值。</summary>
     public string DebugState
@@ -158,8 +161,10 @@ public sealed class SpectrumView : FrameworkElement
 
         if (_running) return;
         _running = true;
+        _lastCompositionTick = 0;
         CompositionTarget.Rendering += OnFrame;
         // Rendering 在正常窗口里每帧都来；QA 的离屏渲染循环不一定驱动它，所以再挂一个定时器兜底。
+        // OnFrame 会判断 150ms 内有没有真正的合成帧，有的话定时器直接返回（不再叠加 30Hz 重绘）。
         _timer ??= new DispatcherTimer(DispatcherPriority.Render)
         {
             Interval = TimeSpan.FromMilliseconds(33),
@@ -186,6 +191,16 @@ public sealed class SpectrumView : FrameworkElement
 
     private void OnFrame(object? sender, EventArgs e)
     {
+        if (sender is DispatcherTimer)
+        {
+            // Normal window: CompositionTarget.Rendering is already updating every compositor frame.
+            // The 33 ms timer is only an offscreen/QA fallback and must not cause extra full redraws.
+            if (Environment.TickCount64 - _lastCompositionTick < 150) return;
+        }
+        else
+        {
+            _lastCompositionTick = Environment.TickCount64;
+        }
         if (!IsVisible || ActualWidth < 4 || ActualHeight < 4) return;
         InvalidateVisual();
     }

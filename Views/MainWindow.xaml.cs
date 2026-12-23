@@ -62,12 +62,10 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DARIUS_DATA_DIR")))
             Title = "Darius Music · 测试环境";
 
-        // 旧版「背景色=透明」才需要分层窗口。新的应用内玻璃界面（GlassUi）明确不采样桌面、
-        // 不做窗口级透明，主窗口始终是普通窗口；背景封面只在程序自己的窗口内显示。
-        // 只要背景色层最终 alpha < 255（透明模式，或背景色不透明度 < 100%），就必须用分层窗口，
-        // 否则没有封面时窗口底部仍是实色，背景不透明度拉低也看不见桌面。
-        _glassMode = !_settings.GlassUi && Services.Palette.PlateAlpha(
-            _settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
+        // 分层窗口（AllowsTransparency）是 WPF 的软件合成路径，只有桌面真的需要透出来时才用：
+        // 透明背景模式，或「背景色不透明度 < 100% 且没有封面填满窗口」。有封面的配置继续走
+        // 普通窗口（GPU 合成），否则 1.4.21 会让动画整体掉到软件帧率。
+        _glassMode = Services.WindowChromePolicy.NeedsLayeredWindow(_settings);
         if (_glassMode) EnterGlassMode();
         else EnableFramelessWindow();
 
@@ -2501,6 +2499,9 @@ public partial class MainWindow : Window
     private void OnNextClick(object sender, RoutedEventArgs e) => _player.Next();
 
     private bool _seeking;
+    private bool _syncingProgress;
+    private string _lastPosLabel = "";
+    private string _lastDurLabel = "";
 
     /// <summary>正在把「上次听到哪」回填到进度条：这段时间里的 Value 变化不是用户操作，不能触发 seek。</summary>
     private bool _restoringResume;
@@ -2519,7 +2520,7 @@ public partial class MainWindow : Window
     /// <summary>松手时已经 seek 过一次，Value 还会再报一次变化，这里要挡掉，否则一次点击跳两下。</summary>
     private void OnProgressChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_restoringResume) return;
+        if (_restoringResume || _syncingProgress) return;
         if (_seeking || sldProgress.IsMouseCaptureWithin) return;
         if ((DateTime.UtcNow - _lastSeekUtc).TotalMilliseconds < 600) return;
         if (Math.Abs(_player.RawPositionMs / 1000.0 - e.NewValue) > 1.2)
@@ -2611,9 +2612,39 @@ public partial class MainWindow : Window
                 Math.Abs((song.Duration - TimeSpan.FromMilliseconds(total)).TotalSeconds) > 1.5)
                 song.Duration = TimeSpan.FromMilliseconds(total);
         }
-        sldProgress.Value = Math.Clamp(positionMs / 1000, 0, total / 1000);
-        txtPos.Text = FormatTime(positionMs / 1000);
-        txtDur.Text = FormatTime(total / 1000);
+        // The slider is advanced by the compositor tick (UpdateMainProgress) so its animation follows
+        // the same 180Hz clock as the player page. Here only the range and (rarely changing) labels
+        // are maintained; assigning the same label text at 60Hz was unnecessary text/layout churn.
+        string pos = FormatTime(positionMs / 1000);
+        if (!string.Equals(pos, _lastPosLabel, StringComparison.Ordinal))
+        {
+            _lastPosLabel = pos;
+            txtPos.Text = pos;
+        }
+        string dur = FormatTime(total / 1000);
+        if (!string.Equals(dur, _lastDurLabel, StringComparison.Ordinal))
+        {
+            _lastDurLabel = dur;
+            txtDur.Text = dur;
+        }
+    }
+
+    /// <summary>Called from the composition tick: keep the main player-bar seek slider moving at the
+    /// actual frame rate (the background timer alone capped its motion at the UI clock rate).</summary>
+    private void UpdateMainProgress()
+    {
+        if (_seeking || _restoringResume || !playerBar.IsVisible) return;
+        double total = _player.Playback.DurationMs;
+        if (total <= 0) return;
+        _syncingProgress = true;
+        try
+        {
+            sldProgress.Value = Math.Clamp(_player.PositionMs / 1000, 0, total / 1000);
+        }
+        finally
+        {
+            _syncingProgress = false;
+        }
     }
 
     private static string FormatTime(double seconds)
@@ -2767,6 +2798,7 @@ public partial class MainWindow : Window
             sidebarLayer.Visibility = _cleanUi ? Visibility.Collapsed : Visibility.Visible;
             libraryLayer.Visibility = _cleanUi ? Visibility.Collapsed : Visibility.Visible;
             themeBackdrop.Visibility = Visibility.Visible;
+            surfaceLayer.Visibility = Visibility.Visible;
             playerPage.Visibility = Visibility.Visible;
             // 先摆成"全透明"，再跑布局、烘背景：这样即使中间有一帧被画出来，也不会先闪一下黑。
             _nowPlayingView.PrepTransition(0, 0, 14);
@@ -2825,6 +2857,10 @@ public partial class MainWindow : Window
             // 页面壁纸已经铺满窗口，下面那层主题壁纸（整窗高斯模糊）留着只是白烧 GPU。
             // 封面还没到、页面背景还是空的时候先别收，等 OnPlayerBackdropBaked 收。
             if (view.BackdropReady) themeBackdrop.Visibility = Visibility.Collapsed;
+            // 播放页的底板不透明，已经盖住主页的背景色层；整层收起，别在下面白画一层整窗 alpha。
+            surfaceLayer.Visibility = Visibility.Collapsed;
+            // 不透明的播放页已经盖住了主页频谱；停掉它的每帧重绘（播放页自己的频谱是另一份）。
+            ApplySpectrumOcclusion();
             view.EndTransition();
         });
     }
@@ -2833,7 +2869,10 @@ public partial class MainWindow : Window
     private void OnPlayerBackdropBaked()
     {
         if (playerPage.Visibility == Visibility.Visible && !_pageClosing && !_pageAnimating)
+        {
             themeBackdrop.Visibility = Visibility.Collapsed;
+            surfaceLayer.Visibility = Visibility.Collapsed;
+        }
     }
 
     /// <summary>关闭转场：反过来 —— 播放页 UI 先退，然后曲库 UI 淡回来、播放页背景淡出去。</summary>
@@ -2841,6 +2880,8 @@ public partial class MainWindow : Window
     {
         if (playerPage.Visibility != Visibility.Visible || _pageClosing) return;
         _pageClosing = true;
+        // 关闭转场一开始就让主页频谱重新画起来：页面背景淡出的那段时间它要露出来。
+        ApplySpectrumOcclusion();
         // 如果入场淡出还没把设置页的控件清掉，现在先清好，下面要让主页重新淡进来。
         FinishDeferredConfigPage();
         int gen = ++_pageAnimGen;
@@ -2874,6 +2915,7 @@ public partial class MainWindow : Window
                 FadeLibraryUi(1, 180, EasingMode.EaseOut, null);
             }
             themeBackdrop.Visibility = Visibility.Visible;
+            surfaceLayer.Visibility = Visibility.Visible;
             view.FadeTransition(0, 0, 10, 180, 180, 0, () =>
             {
                 if (gen != _pageAnimGen) return;
@@ -2891,11 +2933,13 @@ public partial class MainWindow : Window
         sidebarLayer.Opacity = 1;
         libraryLayer.Opacity = 1;
         themeBackdrop.Visibility = Visibility.Visible;
+        surfaceLayer.Visibility = Visibility.Visible;
         _nowPlayingView?.EndTransition();
         playerPage.Visibility = Visibility.Collapsed;
         _pageClosing = false;
         // 清除界面状态下，曲库那两层要保持收起（上面那几行是给正常状态用的）。
         ApplyCleanUiVisibility();
+        ApplySpectrumOcclusion();
     }
 
     /// <summary>主页 UI（侧栏 + 列表）成组淡入淡出：两条动画都结束了才回调。</summary>
@@ -2985,12 +3029,14 @@ public partial class MainWindow : Window
             sidebarLayer.Visibility = Visibility.Collapsed;
             libraryLayer.Visibility = Visibility.Collapsed;
             themeBackdrop.Visibility = Visibility.Collapsed;
+            surfaceLayer.Visibility = Visibility.Collapsed;
             FinishDeferredConfigPage();
         }
         else
         {
             FinishClose();
         }
+        ApplySpectrumOcclusion();
     }
 
     public NowPlayingView? PlayerView => _nowPlayingView;
@@ -3035,6 +3081,19 @@ public partial class MainWindow : Window
         bottomSpectrum.HorizontalAlignment = HorizontalAlignment.Stretch;
         Panel.SetZIndex(bottomSpectrum, 2);
         rootGrid.Children.Add(bottomSpectrum);
+        ApplySpectrumOcclusion();
+    }
+
+    /// <summary>
+    /// 播放页的底板是不透明的，主页那条频谱放在它下面时根本看不见；但 SpectrumView 的
+    /// CompositionTarget.Rendering 循环仍会每帧画 65 根柱子。播放页完全盖住后先 Suppress，
+    /// 关闭转场开始时立刻恢复（那 200ms 里它要随着页面背景淡出露出来）。
+    /// </summary>
+    private void ApplySpectrumOcclusion()
+    {
+        if (bottomSpectrum == null) return;
+        bottomSpectrum.Suppressed =
+            playerPage.Visibility == Visibility.Visible && !_pageClosing && !_pageAnimating;
     }
 
     /// <summary>QA：背景暗度，走和界面外观滑块同一条路（ApplySettings）。</summary>
@@ -4090,7 +4149,7 @@ public partial class MainWindow : Window
             _settings.SurfaceOpacity);
         _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
         // 分层窗口下背景色 alpha 降下来要立刻露出桌面；普通窗口只能等界面安排的重启。
-        bool wantSeeThrough = Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
+        bool wantSeeThrough = Services.WindowChromePolicy.NeedsLayeredWindow(_settings);
         _seeThrough = wantSeeThrough && _glassMode;
         Background = _seeThrough
             ? new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))
@@ -4290,10 +4349,10 @@ public partial class MainWindow : Window
         Services.Palette.Apply(_settings.ThemeAccent, _settings.ThemeSurface, photo, 0xFF, glassUi,
             _settings.SurfaceOpacity);
         _surfaceOpacityApplied = Math.Clamp(_settings.SurfaceOpacity, 0, 100);
-        // 背景色层 alpha < 255（透明模式，或背景色不透明度 < 100%）时窗口必须是分层窗口，才能在没有
-        // 封面时真的看到桌面；这个属性只能在窗口创建前决定，所以模式变化要重启。若现在还不是分层
-        // 窗口，这里先不透明，并给一句提示（界面里改不透明度会自动安排重启）。
-        bool wantSeeThrough = Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
+        // 桌面真的需要透出来时才用分层窗口（透明模式，或背景色半透明且没有封面填满）。这个属性
+        // 只能在窗口创建前决定，所以模式变化要重启。若现在还不是分层窗口，这里先不透明并提示；
+        // 界面里改不透明度/封面时会自动安排重启。
+        bool wantSeeThrough = Services.WindowChromePolicy.NeedsLayeredWindow(_settings);
         _seeThrough = wantSeeThrough && _glassMode;
         // Same 1/255 trick as in the constructor: 0 would make the whole window click-through.
         Background = _seeThrough
@@ -4490,6 +4549,7 @@ public partial class MainWindow : Window
     private bool _frameMonitor;
     private readonly List<double> _frameDeltas = new();
     private double _monitorStartMs;
+    private double _monitorEndMs;
 
     internal void StartFrameMonitor(int ms)
     {
@@ -4498,11 +4558,13 @@ public partial class MainWindow : Window
         _worstFrameMs = 0;
         _frameDeltas.Clear();
         _monitorStartMs = _frameClock.Elapsed.TotalMilliseconds;
+        _monitorEndMs = 0;
         _lastFrameMs = _monitorStartMs;
         var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
+            _monitorEndMs = _frameClock.Elapsed.TotalMilliseconds;
             _frameMonitor = false;
         };
         timer.Start();
@@ -4510,6 +4572,7 @@ public partial class MainWindow : Window
 
     private void OnFrameTick(object? sender, EventArgs e)
     {
+        UpdateMainProgress();
         if (!_frameMonitor) return;
         double now = _frameClock.Elapsed.TotalMilliseconds;
         double delta = now - _lastFrameMs;
@@ -4522,7 +4585,8 @@ public partial class MainWindow : Window
 
     internal string DebugFrameStats()
     {
-        double span = Math.Max(1, _frameClock.Elapsed.TotalMilliseconds - _monitorStartMs);
+        double end = _monitorEndMs > 0 ? _monitorEndMs : _frameClock.Elapsed.TotalMilliseconds;
+        double span = Math.Max(1, end - _monitorStartMs);
         double fps = _frameCount * 1000.0 / span;
         double avg = _frameDeltas.Count > 0 ? _frameDeltas.Average() : 0;
         int over20 = 0, over33 = 0, over6 = 0, over9 = 0;
@@ -4535,6 +4599,46 @@ public partial class MainWindow : Window
         }
         return $"fps={fps:0} frames={_frameCount} avgMs={avg:0.0} worstMs={_worstFrameMs:0.0} " +
                $"over6={over6} over9={over9} over20={over20} over33={over33}";
+    }
+
+    private System.Windows.Media.Animation.DoubleAnimation? _animationProbe;
+
+    /// <summary>
+    /// QA: play a 2 s full-window opacity Storyboard so the WPF animation clock can be measured on
+    /// the actual UI tree. This is the path every Storyboard transition (page/config/drag) uses;
+    /// it is not a DispatcherTimer animation.
+    /// </summary>
+    internal void DebugStartAnimationProbe()
+    {
+        _animationProbe = new System.Windows.Media.Animation.DoubleAnimation(0.86, 1.0,
+            TimeSpan.FromMilliseconds(520))
+        {
+            AutoReverse = true,
+            RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever,
+        };
+        rootGrid.BeginAnimation(OpacityProperty, _animationProbe);
+    }
+
+    internal void DebugStopAnimationProbe()
+    {
+        rootGrid.BeginAnimation(OpacityProperty, null);
+        rootGrid.Opacity = 1;
+        _animationProbe = null;
+    }
+
+    internal void DebugStopFrameMonitor()
+    {
+        if (_frameMonitor) _monitorEndMs = _frameClock.Elapsed.TotalMilliseconds;
+        _frameMonitor = false;
+    }
+
+    internal string DebugAnimationProbeInfo()
+    {
+        var meta = System.Windows.Media.Animation.Timeline.DesiredFrameRateProperty.GetMetadata(
+            typeof(System.Windows.Media.Animation.Timeline));
+        return $"refresh={CurrentLyrics.NativeMethods.DisplayRefreshHz()}Hz " +
+               $"timelineDesiredFrameRate={Convert.ToString(meta.DefaultValue) ?? "null"} " +
+               $"glass={_glassMode}";
     }
 
     /// <summary>QA: opens the desktop-lyrics settings window so its sliders can be timed.</summary>

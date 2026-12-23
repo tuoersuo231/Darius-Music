@@ -38,7 +38,7 @@ public partial class AppearanceSettingsView : UserControl
     internal static bool DebugNoRestart;
     private bool _restarting;
     private DispatcherTimer? _chromeRestartTimer;
-    private string _pendingChromeRestartMessage = "正在重启以应用背景…";
+    private string? _pendingChromeRestartMessage;
 
     public AppearanceSettingsView(AppSettings settings, Action<AppSettings> onApply, Action? onPreview = null,
         Action? onBackdrop = null)
@@ -58,7 +58,7 @@ public partial class AppearanceSettingsView : UserControl
             Apply(s => s.SurfaceOpacity = Math.Round(e.NewValue));
             // Layer transparency is decided when the window is created. 100% -> 半透明 needs
             // AllowsTransparency; wait until the user stops dragging, then restart once.
-            ScheduleChromeRestart("正在重启以应用半透明背景…");
+            ScheduleChromeRestart(null);
         };
         sldSurfaceBlur.ValueChanged += (_, e) =>
         {
@@ -78,6 +78,9 @@ public partial class AppearanceSettingsView : UserControl
                 _onBackdrop();
             }
             else Apply(s => s.ThemeOpacity = Math.Round(e.NewValue));
+            // 封面不透明度到 0% 时“有封面”就不成立：背景色半透明需要切到分层窗口才能看到桌面；
+            // 从 0% 拉回来则切回普通窗口，别让普通使用一直待在软件合成路径里。
+            ScheduleChromeRestart(null);
         };
         sldThemeBlur.ValueChanged += (_, e) =>
         {
@@ -202,12 +205,9 @@ public partial class AppearanceSettingsView : UserControl
         RestartIfChromeChanged();
     }
 
-    /// <summary>
-    /// 背景色层最终 alpha &lt; 255（透明模式，或背景色不透明度低于 100%）时，主窗口需要分层窗口
-    /// 才能在没有封面时看到桌面。
-    /// </summary>
+    /// <summary>当前配置是否真的需要分层窗口（见 <see cref="Services.WindowChromePolicy"/>）。</summary>
     private bool WantsLayeredBackground =>
-        Services.Palette.PlateAlpha(_settings.ThemeSurface, _settings.SurfaceOpacity) < 0xFF;
+        Services.WindowChromePolicy.NeedsLayeredWindow(_settings);
 
     /// <summary>The main window, whether this view is inside the old window wrapper or the new page host.</summary>
     private MainWindow? OwnerMain
@@ -224,17 +224,21 @@ public partial class AppearanceSettingsView : UserControl
 
     /// <summary>
     /// 透明背景要求窗口是分层窗口（AllowsTransparency + 无边框），而这只能在窗口创建前决定。
-    /// 玻璃 UI 模式使用普通窗口，不使用透明背景，所以该模式下不触发这条重启路径。
+    /// 现在两个方向都切换：需要桌面透出时切分层，有封面/背景变实时不透明时切回普通窗口，避免
+    /// 一直留在较慢的软件合成路径里。
     /// </summary>
-    private void RestartIfChromeChanged(string message = "正在重启以应用透明背景…")
+    private void RestartIfChromeChanged(string? message = null)
     {
         if (_settings.GlassUi) return;
-        if (!WantsLayeredBackground || WindowIsGlass) return;
-        RestartProcess(message);
+        bool wantsLayered = WantsLayeredBackground;
+        if (wantsLayered == WindowIsGlass) return;
+        RestartProcess(message ?? (wantsLayered
+            ? "正在重启以应用半透明背景…"
+            : "正在重启以恢复普通窗口…"));
     }
 
     /// <summary>滑块拖动结束约 0.7 秒后，只在当前窗口形态确实需要切换时重启一次。</summary>
-    private void ScheduleChromeRestart(string message)
+    private void ScheduleChromeRestart(string? message)
     {
         _pendingChromeRestartMessage = message;
         if (_chromeRestartTimer == null)
@@ -565,6 +569,8 @@ public partial class AppearanceSettingsView : UserControl
     {
         Apply(s => s.ThemeImage = Services.Palette.CoverToken);
         RefreshFields();
+        // 有封面后不必再走分层窗口：立即切回 GPU 合成的普通窗口。
+        RestartIfChromeChanged();
     }
 
     private void OnPickThemeImage(object sender, RoutedEventArgs e)
@@ -578,12 +584,15 @@ public partial class AppearanceSettingsView : UserControl
         if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
         Apply(s => s.ThemeImage = dialog.FileName);
         RefreshFields();
+        RestartIfChromeChanged();
     }
 
     private void OnClearThemeImage(object sender, RoutedEventArgs e)
     {
         Apply(s => s.ThemeImage = "");
         RefreshFields();
+        // 没封面后，半透明背景色要透出桌面就只剩分层窗口一条路。
+        RestartIfChromeChanged();
     }
 
     // ---- QA (--swatch-qa) ---------------------------------------------------------------
@@ -602,7 +611,7 @@ public partial class AppearanceSettingsView : UserControl
 
     /// <summary>QA: 这次切换要不要重开窗口（只有「需要分层背景但当前不是分层窗口」才需要）。</summary>
     internal string DebugChromePlan =>
-        $"wantsLayered={WantsLayeredBackground} glass={WindowIsGlass} restart={WantsLayeredBackground && !WindowIsGlass} " +
+        $"wantsLayered={WantsLayeredBackground} glass={WindowIsGlass} restart={WantsLayeredBackground != WindowIsGlass} " +
         $"surface={_settings.ThemeSurface} surfaceOpacity={_settings.SurfaceOpacity:0} hint='{txtSurfaceHint.Text}'";
 
     /// <summary>这一排现在长什么样：chip 数量（含透明）、颜色顺序、设置里记的常用色。</summary>

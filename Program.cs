@@ -3061,6 +3061,11 @@ public static class Program
             Console.WriteLine(result);
             return;
         }
+        if (args.Contains("--anim-fps"))
+        {
+            RunAnimFps(app, args, settings);
+            return;
+        }
         if (args.Contains("--ui-shot"))
         {
             RunUiShot(app, args, settings);
@@ -6986,6 +6991,92 @@ var settingsWindow = new SettingsWindow(settings, _ => { });
             }
         }
         main.ForceExit();
+    }
+
+    /// <summary>
+    /// Focused animation-cadence QA: real app window, real song/artwork/lyrics, measures a page
+    /// that is already animating (spectrum / lyric karaoke) plus a full-window WPF Storyboard.
+    /// Pass --perf-front to put the window above everything else so DWM really presents these frames
+    /// (an occluded window would be throttled and give a meaningless number).
+    /// </summary>
+    private static void RunAnimFps(Application app, string[] args, AppSettings settings)
+    {
+        string path = Arg(args, "--anim-fps") ?? "anim-fps.txt";
+        var ctl = new PlayerController(settings);
+        var win = new MainWindow(ctl)
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = 40,
+            Top = 40,
+            Width = 1180,
+            Height = 760,
+        };
+        if (args.Contains("--perf-front")) win.Topmost = true;
+        win.Show();
+        if (args.Contains("--perf-focus")) win.Activate();
+        app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        string folder = Arg(args, "--folder") ?? "";
+        RunBlocking(app, folder.Length > 0 ? ctl.ShowLocalAsync(folder) : ctl.ShowLibraryAsync());
+        PumpFrames(500);
+        if (ctl.Songs.Count > 0)
+        {
+            ctl.Playback.SetVolume(0);
+            RunBlocking(app, ctl.PlayAsync(ctl.Songs[0]));
+            for (int i = 0; i < 18; i++)
+            {
+                app.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                Thread.Sleep(100);
+            }
+        }
+        PumpFrames(400);
+        // A screen capture next to the report proves the window really was presenting frames (not
+        // hidden behind a fullscreen game) during the measurement.
+        CaptureScreen(win, Path.ChangeExtension(path, ".screen.png"));
+
+        var lines = new List<string>
+        {
+            "clock: " + win.DebugAnimationProbeInfo(),
+            $"window={win.ActualWidth:0}x{win.ActualHeight:0} glass={win.DebugGlassMode} " +
+            $"surface={settings.ThemeSurface} opacity={settings.SurfaceOpacity:0} " +
+            $"image='{settings.ThemeImage}' blur={settings.ThemeBlur:0} " +
+            $"spectrum={SpectrumOptions.Current.Enabled} playerSpectrum={settings.PlayerSpectrum}",
+        };
+        void Measure(string tag, int ms = 1600)
+        {
+            var proc = System.Diagnostics.Process.GetCurrentProcess();
+            var cpu0 = proc.TotalProcessorTime;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            win.StartFrameMonitor(ms);
+            PumpFrames(ms + 80);
+            win.DebugStopFrameMonitor();
+            sw.Stop();
+            var cpu1 = proc.TotalProcessorTime;
+            double cpuPct = sw.Elapsed.TotalMilliseconds > 1
+                ? (cpu1 - cpu0).TotalMilliseconds / sw.Elapsed.TotalMilliseconds * 100
+                : 0;
+            lines.Add($"{tag,-24} {win.DebugFrameStats()} cpu={cpuPct:0}%1core");
+        }
+
+        // Existing per-frame work on the main page (spectrum bars + progress/custom loops).
+        Measure("main-spectrum");
+        // WPF Storyboard on the actual full visual tree: this is the clock page/config transitions use.
+        win.DebugStartAnimationProbe();
+        PumpFrames(200);
+        Measure("main-storyboard");
+        win.DebugStopAnimationProbe();
+        PumpFrames(120);
+
+        win.DebugOpenPlayerPage();
+        PumpFrames(450);
+        Measure("player-lyrics");
+        win.DebugStartAnimationProbe();
+        PumpFrames(200);
+        Measure("player-storyboard");
+        win.DebugStopAnimationProbe();
+
+        File.WriteAllLines(path, lines);
+        win.Close();
+        app.Shutdown();
     }
 
     private static void RunUiShot(Application app, string[] args, AppSettings settings)

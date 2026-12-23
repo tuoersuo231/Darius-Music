@@ -65,6 +65,9 @@ public sealed class NowPlayingView : Grid
     // 转场用的两个可独立动画的层：背景层（壁纸 + 压暗）和 UI 层（封面 / 字幕 / 控件 / 顶栏）。
     // 入场时只有 UI 层淡入并轻轻上浮，背景层原地淡入、不位移 —— 背景不会跟着"弹"。
     private readonly Grid _backLayer = new();
+    /// <summary>The cacheable half of the page (base + pre-blurred artwork + scrim). It sits inside the
+    /// opacity-animated _backLayer so the 180Hz page transition doesn't invalidate its bitmap.</summary>
+    private readonly Grid _backCache = new();
     private readonly Grid _ui = new();
     private readonly TranslateTransform _uiLift = new();
     /// <summary>界面元素是否显示（「清除界面」把它置 false，只留背景 + 字幕）。</summary>
@@ -140,6 +143,10 @@ public sealed class NowPlayingView : Grid
         // 外层的 Transparent 只用来让这块区域参与命中测试（点击页面背景能关掉 ⋯ 面板）。
         Background = Brushes.Transparent;
         ClipToBounds = true;
+        // 播放页背景（深色底板 + 预模糊封面 + 压暗）在字幕每帧重绘时完全不变，缓存一份即可。
+        // 缓存挂在 _backCache，而不是被动画 Opacity 的 _backLayer 上：改缓存元素自身的
+        // Opacity 会让 BitmapCache 每帧失效，等于白缓存。
+        _backCache.CacheMode = new BitmapCache { SnapsToDevicePixels = true, EnableClearType = false };
         System.Windows.Documents.TextElement.SetForeground(this, (Brush)Application.Current.Resources["TextBrush"]);
         System.Windows.Documents.TextElement.SetFontFamily(this, (FontFamily)Application.Current.Resources["UiFont"]);
 
@@ -186,6 +193,9 @@ public sealed class NowPlayingView : Grid
             HorizontalAlignment = HorizontalAlignment.Center,
             Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 36, ShadowDepth = 10, Opacity = 0.55 },
         };
+        // The cover never changes while the page is showing unless a new track starts; caching its
+        // shadow stops the page's UI fade from re-evaluating a 36px blur every frame.
+        _coverFrame.CacheMode = new BitmapCache { SnapsToDevicePixels = true };
 
         _title = new TextBlock
         {
@@ -417,9 +427,10 @@ public sealed class NowPlayingView : Grid
         };
 
         // 背景层：深色底板 + 壁纸 + 压暗。它是转场里"不动"的那一半（只变透明度）。
-        _backLayer.Children.Add(_base);
-        _backLayer.Children.Add(_backdrop);
-        _backLayer.Children.Add(_scrim);
+        _backCache.Children.Add(_base);
+        _backCache.Children.Add(_backdrop);
+        _backCache.Children.Add(_scrim);
+        _backLayer.Children.Add(_backCache);
 
         // UI 层：封面色块 / 歌词 / 进度 / 控键 / 顶栏两个图标按钮，作为一个整体淡入上浮。
         _ui.Children.Add(_content);
@@ -1217,6 +1228,9 @@ public sealed class NowPlayingView : Grid
         _stack.Snap();
     });
 
+    private string _lastPosLabel = "";
+    private string _lastDurLabel = "";
+
     private void OnTick(double positionMs)
     {
         if (!IsVisible) return;
@@ -1229,16 +1243,25 @@ public sealed class NowPlayingView : Grid
         // 没有时长标签的文件（网易云下载的 mp3）Maximum 只有 1 秒，滑块一播放就顶满；以媒体为准。
         if (total > 0 && Math.Abs(_progress.Maximum - total / 1000.0) > 1.5)
             _progress.Maximum = total / 1000.0;
-        if (!_dragging)
+        // The progress bar itself is advanced once per compositor frame in OnFrameTick; this label
+        // clock only updates its range and the two labels. Labels change once a second, so assigning
+        // the same string on every clock tick was pure text/layout churn during lyric animation.
+        string pos = FormatTime(positionMs / 1000);
+        if (!string.Equals(pos, _lastPosLabel, StringComparison.Ordinal))
         {
-            _progress.Value = Math.Clamp(positionMs / 1000, 0, _progress.Maximum);
-            _posText.Text = FormatTime(positionMs / 1000);
+            _lastPosLabel = pos;
+            _posText.Text = pos;
         }
         if (total > 0 && _player.Current != null)
         {
             // Remaining time, like the reference player ("-5:02"), not the total.
             double left = Math.Max(0, total - positionMs) / 1000.0;
-            _durText.Text = "-" + FormatTime(left);
+            string dur = "-" + FormatTime(left);
+            if (!string.Equals(dur, _lastDurLabel, StringComparison.Ordinal))
+            {
+                _lastDurLabel = dur;
+                _durText.Text = dur;
+            }
         }
     }
 
@@ -1247,7 +1270,12 @@ public sealed class NowPlayingView : Grid
     private void OnFrameTick(object? sender, EventArgs e)
     {
         if (!_initialised || !IsVisible || _resizeHold || _dragHold) return;
-        _stack.Advance(_demoPin ?? (long)Math.Max(0, _player.PositionMs));
+        double position = _demoPin ?? Math.Max(0, _player.PositionMs);
+        _stack.Advance((long)position);
+        // 进度条也在合成帧上推进（不要让它落后于 16ms 的播放器定时器：那等于把进度条的
+        // 动画锁在 60Hz，和歌词的 180Hz 不同步）。时间文字仍由 OnTick 每秒更新一次。
+        if (!_dragging)
+            _progress.Value = Math.Clamp(position / 1000, 0, _progress.Maximum);
     }
 
     private void SyncLyrics()    {
