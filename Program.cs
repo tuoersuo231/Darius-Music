@@ -1615,6 +1615,14 @@ public static class Program
             RunBlocking(app, burstController.ShowLibraryAsync());
             app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             Thread.Sleep(400);
+            void WaitUi(int ms)
+            {
+                var frame = new DispatcherFrame();
+                var timer = new DispatcherTimer(TimeSpan.FromMilliseconds(ms), DispatcherPriority.Background,
+                    (s, e) => { ((DispatcherTimer)s!).Stop(); frame.Continue = false; }, app.Dispatcher);
+                Dispatcher.PushFrame(frame);
+            }
+
             burstWindow.PrepareDropForQa(200);
             app.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
             for (int frame = 0; frame < 10; frame++)
@@ -1622,7 +1630,7 @@ public static class Program
                 if (frame == 2) burstWindow.SimulateDropForQa();
                 app.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
                 Save(burstWindow, Path.Combine(burstDir, $"f{frame:00}.png"));
-                Thread.Sleep(35);
+                WaitUi(35);
             }
             burstWindow.Close();
             return;
@@ -1637,8 +1645,14 @@ public static class Program
             RunBlocking(app, dragController.ShowLibraryAsync());
             app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             Thread.Sleep(400);
+            app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             dragWindow.RunDragVisualTest(330);
-            Thread.Sleep(800);
+            {
+                var frame = new DispatcherFrame();
+                var timer = new DispatcherTimer(TimeSpan.FromMilliseconds(800), DispatcherPriority.Background,
+                    (s, e) => { ((DispatcherTimer)s!).Stop(); frame.Continue = false; }, app.Dispatcher);
+                Dispatcher.PushFrame(frame);
+            }
             app.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
             Save(dragWindow, dragPath);
             dragWindow.Close();

@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
@@ -105,10 +106,16 @@ public partial class MainWindow : Window
         SizeChanged += (_, _) =>
         {
             if (IsLoaded) ApplyThemeImageGeometry(EffectiveBackdropBlur());
+            if (IsLoaded) ScheduleGhostBackdropPrewarm();
         };
         themeBackdrop.SizeChanged += (_, _) =>
         {
             if (IsLoaded) ApplyThemeImageGeometry(EffectiveBackdropBlur());
+            if (IsLoaded) ScheduleGhostBackdropPrewarm();
+        };
+        dragLayer.SizeChanged += (_, _) =>
+        {
+            if (IsLoaded) ScheduleGhostBackdropPrewarm();
         };
 
         // Typing in the online view runs a server search; wait for the typing to stop so one keyword
@@ -268,6 +275,7 @@ public partial class MainWindow : Window
         catch { }
         // 上次听着的那首歌：同一套界面里把歌、歌单、进度条放回原位，不弹任何窗口。
         TryRestoreLastSession();
+        ScheduleGhostBackdropPrewarm();
 
         // Preview/QA hook: DARIUS_DEBUG_CONFIG_PAGE=download|appearance|spectrum|lyrics|hotkeys
         // opens a right-side config page right after startup so it can be screenshotted.
@@ -1499,15 +1507,26 @@ public partial class MainWindow : Window
     // ---------- drag to reorder: lift the row, open a 2/3-row gap at the target ----------
     private Point _dragStart;
     private Song? _dragSong;
-    private Border? _ghost;
+    private Grid? _ghost;
+    private TranslateTransform? _ghostShift;
+    private ImageBrush? _ghostBackdropBrush;
+    private Rect _ghostBackdropRegion;
+    private BitmapSource? _ghostBackdropCache;
+    private string _ghostBackdropCacheKey = "";
+    private DispatcherTimer? _ghostBackdropWarmTimer;
+    private Point _ghostRootBase;
+    private Point _listToDragLayer;
+    private bool _dropAnimating;
     private ListBoxItem? _sourceItem;
     private double _gapOpen;
     private double _rowHeight = 57;
     private double _grabOffsetY;
     private int _insertIndex = -1;
+    private int _dragFromIndex = -1;
 
     private void OnSongDragStart(object sender, MouseButtonEventArgs e)
     {
+        if (_dropAnimating) { _dragSong = null; return; }
         _dragStart = e.GetPosition(lstSongs);
         _dragSong = ItemUnder(_dragStart);
         if (_dragSong == null) return;
@@ -1517,7 +1536,7 @@ public partial class MainWindow : Window
 
     private void OnSongDragMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || _dragSong == null) return;
+        if (_dropAnimating || e.LeftButton != MouseButtonState.Pressed || _dragSong == null) return;
         var position = e.GetPosition(lstSongs);
         if (Math.Abs(position.Y - _dragStart.Y) < 6 && Math.Abs(position.X - _dragStart.X) < 6) return;
 
@@ -1538,73 +1557,229 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Lifts the row out of the list: a snapshot card floats under the cursor and the original slot
-    /// collapses, so the list closes up. The insertion point is shown by opening a gap of 2/3 of a
-    /// row height at the row the cursor is over.
+    /// Lifts the row out of the list as a live copy of the same item template (not a resampled
+    /// screenshot): it keeps the row's own text, padding and colors. The source slot stays reserved
+    /// as the placeholder gap, so the rows below do not jump up as if the song had been deleted.
     /// </summary>
     private void BeginDrag(Song song)
     {
         if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is not ListBoxItem item) return;
         _rowHeight = item.ActualHeight > 4 ? item.ActualHeight : 57;
+        _dragFromIndex = _view.IndexOf(song);
+        _insertIndex = _dragFromIndex;
+        _gapOpen = 0;
 
-        // Snapshot before the row is hidden: a VisualBrush of a collapsed element renders empty.
-        // 2x snapshot (drawn at 1x) keeps the card sharp; the row width comes from the list so the
-        // duration column is not clipped while the row is collapsed.
-        double cardWidth = lstSongs.ActualWidth - 12;
-        double cardHeight = item.ActualHeight;
-        var snapshot = new System.Windows.Media.Imaging.RenderTargetBitmap(
-            Math.Max(1, (int)(cardWidth * 2)), Math.Max(1, (int)(cardHeight * 2)), 192, 192,
-            PixelFormats.Pbgra32);
-        var visual = new System.Windows.Media.DrawingVisual();
-        using (var context = visual.RenderOpen())
-        {
-            var brush = new VisualBrush(item) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top };
-            context.DrawRectangle(brush, null, new Rect(0, 0, cardWidth, cardHeight));
-        }
-        snapshot.Render(visual);
-        snapshot.Freeze();
-        var imageBrush = new ImageBrush(snapshot) { Stretch = Stretch.Uniform };
-        _ghost = new Border
+        double cardWidth = Math.Max(1, item.ActualWidth);
+        double cardHeight = Math.Max(1, item.ActualHeight);
+        _listToDragLayer = lstSongs.TranslatePoint(new Point(0, 0), dragLayer);
+        var originInLayer = item.TranslatePoint(new Point(0, 0), dragLayer);
+        var layerOriginInRoot = dragLayer.TranslatePoint(new Point(0, 0), rootGrid);
+        _ghostBackdropRegion = new Rect(layerOriginInRoot.X, layerOriginInRoot.Y,
+            dragLayer.ActualWidth, dragLayer.ActualHeight);
+        var windowBackground = GetGhostBackdrop(_ghostBackdropRegion);
+        _ghostRootBase = dragLayer.TranslatePoint(new Point(originInLayer.X, originInLayer.Y), rootGrid);
+
+        // No shadow substrate: its black fill (and the thin 1px edge that escaped around the
+        // background crop) was the line that appeared above and to the left of the floating row.
+        var ghost = new Grid
         {
             Width = cardWidth,
             Height = cardHeight,
-            CornerRadius = new CornerRadius(8),
-            Background = new SolidColorBrush(Color.FromRgb(0x1B, 0x21, 0x2E)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x46, 0x5E)),
-            BorderThickness = new Thickness(1),
-            Opacity = 0.98,
             IsHitTestVisible = false,
-            Effect = new System.Windows.Media.Effects.DropShadowEffect
-            {
-                BlurRadius = 24,
-                ShadowDepth = 8,
-                Opacity = 0.5,
-                Color = Colors.Black,
-            },
-            Child = new Rectangle { Fill = imageBrush, Width = cardWidth, Height = cardHeight, RadiusX = 8, RadiusY = 8 },
-            // The card's content never changes while it flies, so rasterise it once: without this the
-            // blur + 2x snapshot were re-rasterised every frame and the glide ran at ~25 fps.
-            CacheMode = new System.Windows.Media.BitmapCache(),
-
+            SnapsToDevicePixels = true,
         };
-        dragLayer.Children.Add(_ghost);
 
-        // Lift: the card swells a hair and fades up instead of appearing fully formed.
-        var liftScale = new ScaleTransform(0.985, 0.985);
-        _ghost.RenderTransformOrigin = new Point(0.5, 0.5);
-        _ghost.RenderTransform = liftScale;
-        var liftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var liftDuration = new Duration(TimeSpan.FromMilliseconds(150));
-        _ghost.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.98, liftDuration) { EasingFunction = liftEase, From = 0.55 });
-        liftScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.012, liftDuration) { EasingFunction = liftEase });
-        liftScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.012, liftDuration) { EasingFunction = liftEase });
+        // The dragged row needs an opaque surface or the rows underneath show through the text.
+        // Use the window's own theme backdrop crop (not a newly invented card colour): the crop
+        // follows the ghost, so it always matches the background that would be behind the row and
+        // hides the rows underneath cleanly. The row content itself stays a live, unblurred visual.
+        if (windowBackground != null)
+        {
+            var backdropBrush = new ImageBrush(windowBackground)
+            {
+                Stretch = Stretch.Fill,
+                ViewboxUnits = BrushMappingMode.Absolute,
+                Viewbox = new Rect(_ghostRootBase.X - _ghostBackdropRegion.X,
+                    _ghostRootBase.Y - _ghostBackdropRegion.Y, cardWidth, cardHeight),
+                TileMode = TileMode.None,
+            };
+            _ghostBackdropBrush = backdropBrush;
+            ghost.Children.Add(new Rectangle
+            {
+                Width = cardWidth,
+                Height = cardHeight,
+                Fill = backdropBrush,
+                IsHitTestVisible = false,
+                SnapsToDevicePixels = true,
+            });
+            RenderOptions.SetBitmapScalingMode(ghost.Children[^1], BitmapScalingMode.Linear);
+        }
 
-        // The source row disappears and its slot collapses: only the card remains on screen.
+        var rowClone = new ListBoxItem
+        {
+            Content = song,
+            ContentTemplate = lstSongs.ItemTemplate,
+            ContentTemplateSelector = lstSongs.ItemTemplateSelector,
+            Width = cardWidth,
+            Height = cardHeight,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false,
+            Focusable = false,
+            SnapsToDevicePixels = true,
+        };
+        if (lstSongs.ItemContainerStyle != null) rowClone.Style = lstSongs.ItemContainerStyle;
+        ghost.Children.Add(rowClone);
+
+        dragLayer.Children.Add(ghost);
+        Canvas.SetLeft(ghost, originInLayer.X);
+        Canvas.SetTop(ghost, originInLayer.Y);
+
+        _ghost = ghost;
+        _ghostShift = new TranslateTransform();
+        ghost.RenderTransform = _ghostShift;
+        _ghostTop = originInLayer.Y;
+
+        // No opacity/scale animation on the lifted row: the row is either exactly the source row
+        // or it is not. Keep the slot as Hidden so its height remains in the layout: rows below
+        // must stay put until the gap actually moves to the pointer.
         _sourceItem = item;
-        item.Visibility = Visibility.Collapsed;
+        if (item.RenderTransform is TranslateTransform leftover)
+            leftover.BeginAnimation(TranslateTransform.YProperty, null);
+        item.RenderTransform = Transform.Identity;
+        item.Visibility = Visibility.Hidden;
+        OpenGap(_dragFromIndex);
+    }
 
-        var before = CaptureItemOffsets();
-        AnimateReorder(before, 170);
+    /// <summary>
+    /// A snapshot of only the window's background layers (window wash + theme backdrop + colour
+    /// layer), at device resolution. It is the surface under the floating row, so the row never
+    /// paints a foreign solid card colour and never lets the rows underneath show through its text.
+    /// The crop is moved with the ghost to stay aligned with the window background.
+    /// </summary>
+    private string GhostBackdropKey(Rect region)
+    {
+        var source = themeImage.Source as BitmapSource;
+        string sourceKey = source == null
+            ? "none"
+            : $"{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(source)}:{source.PixelWidth}x{source.PixelHeight}";
+        string windowKey = Background == null
+            ? "none"
+            : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Background).ToString();
+        return $"{region.X:0.##},{region.Y:0.##},{region.Width:0.##},{region.Height:0.##}|" +
+               $"{rootGrid.ActualWidth:0.##}x{rootGrid.ActualHeight:0.##}|" +
+               $"{themeBackdrop.Opacity:0.###}|{themeScrim?.Opacity ?? 0:0.###}|{EffectiveBackdropBlur():0.##}|" +
+               $"{themeImage.Visibility}|{themeImage.ActualWidth:0.##}x{themeImage.ActualHeight:0.##}|" +
+               $"{themeBackdrop.Visibility}|{surfaceLayer.Visibility}|{sourceKey}|{windowKey}|" +
+               $"{_settings.ThemeImage}|{_settings.ThemeSurface}|{_settings.SurfaceOpacity}|" +
+               $"{_settings.ThemeOpacity}|{_settings.ThemeScrim}|{_settings.ThemeBlur}|{_settings.SurfaceBlur}";
+    }
+
+    private BitmapSource? GetGhostBackdrop(Rect region)
+    {
+        string key = GhostBackdropKey(region);
+        if (_ghostBackdropCache != null && _ghostBackdropCacheKey == key)
+            return _ghostBackdropCache;
+
+        // First drag after a theme/cover/window change: fill the cache synchronously. The normal path
+        // is PrewarmGhostBackdrop(), so this fallback only runs if the user beats the idle timer.
+        var bitmap = CaptureWindowBackground(region);
+        if (bitmap != null)
+        {
+            _ghostBackdropCache = bitmap;
+            _ghostBackdropCacheKey = key;
+        }
+        return bitmap;
+    }
+
+    /// <summary>Rebuild the ghost-backdrop crop when the UI is idle. Capturing a theme backdrop is a
+    /// software RenderTargetBitmap pass (~160ms here), so doing it on drag-start makes the drag feel
+    /// stuck before it begins. Prewarming moves that cost off the interaction path.</summary>
+    private void ScheduleGhostBackdropPrewarm()
+    {
+        if (!IsLoaded) return;
+        if (_ghostBackdropWarmTimer == null)
+        {
+            _ghostBackdropWarmTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(280),
+            };
+            _ghostBackdropWarmTimer.Tick += (_, _) =>
+            {
+                _ghostBackdropWarmTimer?.Stop();
+                PrewarmGhostBackdrop();
+            };
+        }
+        _ghostBackdropWarmTimer.Stop();
+        _ghostBackdropWarmTimer.Start();
+    }
+
+    private void PrewarmGhostBackdrop()
+    {
+        if (!IsLoaded || _ghost != null || _dropAnimating || !IsVisible ||
+            WindowState == WindowState.Minimized)
+            return;
+        if (playerPage.Visibility == Visibility.Visible || themeBackdrop.Visibility != Visibility.Visible)
+            return;
+        var origin = dragLayer.TranslatePoint(new Point(0, 0), rootGrid);
+        if (dragLayer.ActualWidth < 4 || dragLayer.ActualHeight < 4) return;
+        var region = new Rect(origin.X, origin.Y, dragLayer.ActualWidth, dragLayer.ActualHeight);
+        string key = GhostBackdropKey(region);
+        if (_ghostBackdropCache != null && _ghostBackdropCacheKey == key) return;
+
+        var bitmap = CaptureWindowBackground(region);
+        if (bitmap != null)
+        {
+            _ghostBackdropCache = bitmap;
+            _ghostBackdropCacheKey = key;
+        }
+    }
+
+    private BitmapSource? CaptureWindowBackground(Rect region)
+    {
+        double w = rootGrid.ActualWidth;
+        double h = rootGrid.ActualHeight;
+        if (w < 4 || h < 4 || region.Width < 4 || region.Height < 4) return null;
+
+        // The row only needs a crop of the already-blurred backdrop, so render the list's own
+        // rectangle at half resolution. That is visually indistinguishable behind a 18-60px blur.
+        const double sampleScale = 0.5;
+        var dpi = VisualTreeHelper.GetDpi(rootGrid);
+        int pw = Math.Max(1, (int)Math.Round(region.Width * dpi.DpiScaleX * sampleScale));
+        int ph = Math.Max(1, (int)Math.Round(region.Height * dpi.DpiScaleY * sampleScale));
+
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.PushTransform(new TranslateTransform(-region.X, -region.Y));
+            if (Background is Brush windowBrush)
+                dc.DrawRectangle(windowBrush, null, new Rect(0, 0, w, h));
+
+            void DrawLayer(FrameworkElement layer)
+            {
+                if (!layer.IsVisible || layer.ActualWidth < 1 || layer.ActualHeight < 1) return;
+                var origin = layer.TranslatePoint(new Point(0, 0), rootGrid);
+                var brush = new VisualBrush(layer)
+                {
+                    Stretch = Stretch.None,
+                    AlignmentX = AlignmentX.Left,
+                    AlignmentY = AlignmentY.Top,
+                };
+                dc.DrawRectangle(brush, null,
+                    new Rect(origin.X, origin.Y, layer.ActualWidth, layer.ActualHeight));
+            }
+
+            DrawLayer(themeBackdrop);
+            DrawLayer(surfaceLayer);
+            dc.Pop();
+        }
+
+        var bitmap = new RenderTargetBitmap(pw, ph,
+            96 * dpi.DpiScaleX * sampleScale, 96 * dpi.DpiScaleY * sampleScale,
+            PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        bitmap.Freeze();
+        return bitmap;
     }
 
     private void EndDrag(Song song, DragDropEffects effect = DragDropEffects.Move)
@@ -1613,49 +1788,15 @@ public partial class MainWindow : Window
         int to = effect == DragDropEffects.None ? -1 : _insertIndex;
         _insertIndex = -1;
 
-        // The card glides into the slot it is about to occupy while the rows underneath run a FLIP
-        // pass, so the landing frame has motion instead of a jump. Positions are captured before the
-        // rebuild, which is what makes the rows slide from where they were to where they now are.
+        // Capture where the rows are *visually* right now (including the open gap). The drop path
+        // closes the gap and commits the order immediately, then turns those old positions into
+        // inverse transforms so every row animates once to its final place, together with the ghost.
         var before = CaptureItemOffsets();
         StartFrameMonitor(700);
 
         if (_ghost != null)
         {
-            double target = GhostSlotTop(to, from);
-            // The slot row is currently pushed down by the open gap; the card has to land where the
-            // row will sit once that gap closes, or it would jump by two thirds of a row on release.
-            if (to >= 0 && to < _view.Count &&
-                lstSongs.ItemContainerGenerator.ContainerFromItem(_view[to]) is ListBoxItem slotRow &&
-                slotRow.RenderTransform is TranslateTransform slotShift)
-                target -= slotShift.Y;
-            // A cancelled drag (Esc, released outside the window) never ran DragOver, so Canvas.Top is
-            // still NaN — and DoubleAnimation(NaN) throws, which took the whole app down.
-            if (double.IsNaN(target) || target < 0) target = Canvas.GetTop(_ghost);
-            if (double.IsNaN(target)) target = Math.Max(0, _ghostTop);
-            var glide = new DoubleAnimation(target, new Duration(TimeSpan.FromMilliseconds(150)))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            };
-            bool landed = false;
-            void Land()
-            {
-                if (landed) return;
-                landed = true;
-                // The gap was already open at this slot, so the rows underneath are where they belong:
-                // rebuilding now only swaps the flying card for the real row. A second FLIP pass here
-                // made the list slide again right after the card landed — the "double motion" bug.
-                FinishDrag(song, from, to);
-            }
-            glide.Completed += (_, _) => Land();
-            _ghost.BeginAnimation(Canvas.TopProperty, glide);
-            // 兜底：动画时钟如果没走（窗口被遮挡/最小化、合成被关掉），被抬起的行就会永远留在
-            // Collapsed 状态——歌从列表里消失。所以无论动画有没有跑完，都必须落一次。
-            var guard = new DispatcherTimer(DispatcherPriority.Background)
-            {
-                Interval = TimeSpan.FromMilliseconds(420),
-            };
-            guard.Tick += (_, _) => { guard.Stop(); Land(); };
-            guard.Start();
+            BeginDropAnimation(song, from, to, before);
             return;
         }
 
@@ -1663,25 +1804,231 @@ public partial class MainWindow : Window
         AnimateReorder(before, 210);
     }
 
-    private double GhostSlotTop(int insertIndex, int from)
+    /// <summary>
+    /// The ghost and the rows share one landing clock. The order is committed before the first frame
+    /// (synchronously, with the source slot reserved via Hidden), so the rows can FLIP directly from
+    /// their pre-drop positions to the final layout without a second motion after the card lands.
+    /// </summary>
+    private void BeginDropAnimation(Song song, int from, int to, Dictionary<Song, double> before)
     {
-        if (dragLayer.ActualHeight < 4) return -1;
-        if (insertIndex >= _view.Count)
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        _dropAnimating = true;
+
+        int count = _view.Count;
+        int finalIndex = from;
+        bool moved = false;
+        if (to >= 0 && from >= 0 && count > 0)
         {
-            for (int i = _view.Count - 1; i >= 0; i--)
-            {
-                if (i == from) continue;
-                if (lstSongs.ItemContainerGenerator.ContainerFromItem(_view[i]) is ListBoxItem last &&
-                    last.Visibility == Visibility.Visible)
-                    return Math.Min(dragLayer.ActualHeight - (_ghost?.Height ?? 0),
-                        last.TranslatePoint(new Point(0, 0), lstSongs).Y + last.ActualHeight - 6);
-            }
-            return -1;
+            finalIndex = FinalIndexForSlot(to, from);
+            moved = finalIndex != from;
         }
-        if (insertIndex >= 0 && insertIndex < _view.Count &&
-            lstSongs.ItemContainerGenerator.ContainerFromItem(_view[insertIndex]) is ListBoxItem row)
-            return row.TranslatePoint(new Point(0, 0), lstSongs).Y;
-        return -1;
+
+        // Kill the gap transforms (and any drag-start FLIP) before the final layout is measured.
+        ResetRowTransforms();
+        _gapOpen = 0;
+
+        var source = _sourceItem;
+        if (source != null)
+        {
+            source.RenderTransform = Transform.Identity;
+            // Hidden, not Collapsed: it must keep its final row height while the ghost is flying,
+            // otherwise the list closes one more row and the ghost has to land on a moving target.
+            source.Visibility = Visibility.Hidden;
+        }
+
+        if (moved)
+        {
+            _view.Move(from, finalIndex);
+            RenumberView();
+        }
+
+        // Force the final base positions now. The existing row positions are already captured in
+        // `before`; no intermediate frame is painted between this layout pass and the FLIP setup.
+        lstSongs.UpdateLayout();
+        var sourceContainer = lstSongs.ItemContainerGenerator.ContainerFromItem(song) as ListBoxItem;
+        if (sourceContainer == null && source != null && ReferenceEquals(source.DataContext, song))
+            sourceContainer = source;
+        if (sourceContainer != null)
+        {
+            sourceContainer.RenderTransform = Transform.Identity;
+            sourceContainer.Visibility = Visibility.Hidden;
+        }
+        _sourceItem = sourceContainer;
+
+        AnimateRowsFromOffsets(before, 180, song);
+
+        double target = GhostSlotTopForFinal(song, sourceContainer);
+        if (double.IsNaN(target) || target < 0) target = _ghostTop;
+
+        if (_ghost == null || _ghostShift == null)
+        {
+            LandDrop(song, from, finalIndex, moved, clock, true);
+            return;
+        }
+
+        double baseTop = Canvas.GetTop(_ghost);
+        if (double.IsNaN(baseTop)) baseTop = _ghostTop;
+        double ghostShiftTarget = target - baseTop;
+        var glide = new DoubleAnimation(_ghostShift.Y, ghostShiftTarget,
+            new Duration(TimeSpan.FromMilliseconds(180)))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+
+        // Keep the background crop registered to the window for the whole flight as well.
+        if (_ghostBackdropBrush != null)
+        {
+            var fromRect = _ghostBackdropBrush.Viewbox;
+            var toRect = new Rect(fromRect.X,
+                _ghostRootBase.Y + ghostShiftTarget - _ghostBackdropRegion.Y,
+                fromRect.Width, fromRect.Height);
+            var backdropGlide = new RectAnimation(fromRect, toRect,
+                new Duration(TimeSpan.FromMilliseconds(180)))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            };
+            _ghostBackdropBrush.BeginAnimation(ImageBrush.ViewboxProperty, backdropGlide,
+                HandoffBehavior.SnapshotAndReplace);
+        }
+
+        bool landed = false;
+        DispatcherTimer? guard = null;
+        void Land(bool force)
+        {
+            if (landed) return;
+            landed = true;
+            guard?.Stop();
+            LandDrop(song, from, finalIndex, moved, clock, force);
+        }
+
+        glide.Completed += (_, _) => Land(false);
+        _ghostShift.BeginAnimation(TranslateTransform.YProperty, glide, HandoffBehavior.SnapshotAndReplace);
+
+        // The animation clock can be stopped by an occluded/minimised window. Never leave the
+        // source row Hidden forever if neither Completed nor the clock fires.
+        guard = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(420),
+        };
+        guard.Tick += (_, _) => Land(true);
+        guard.Start();
+    }
+
+    /// <summary>Land the ghost on the final slot: reveal the real row, remove the floating copy, and
+    /// publish the committed order once the animation is visually done. The background dispatcher
+    /// write is intentionally after landing so it cannot stutter the flight.</summary>
+    private void LandDrop(Song song, int from, int finalIndex, bool moved,
+        System.Diagnostics.Stopwatch clock, bool force)
+    {
+        var source = _sourceItem;
+        if (source != null)
+        {
+            if (source.RenderTransform is TranslateTransform shift)
+            {
+                shift.BeginAnimation(TranslateTransform.YProperty, null);
+                shift.Y = 0;
+            }
+            source.RenderTransform = Transform.Identity;
+            source.Visibility = Visibility.Visible;
+        }
+        _sourceItem = null;
+        _dragFromIndex = -1;
+
+        if (_ghostShift != null)
+            _ghostShift.BeginAnimation(TranslateTransform.YProperty, null);
+        _ghostShift = null;
+        if (_ghostBackdropBrush != null)
+            _ghostBackdropBrush.BeginAnimation(ImageBrush.ViewboxProperty, null);
+        _ghostBackdropBrush = null;
+        if (_ghost != null)
+        {
+            if (dragLayer.Children.Contains(_ghost)) dragLayer.Children.Remove(_ghost);
+            _ghost = null;
+        }
+
+        // Fallback: if the animation clock never reached the end, put every row back in its final
+        // resting position rather than leaving the FLIP offsets frozen.
+        if (force) ResetRowTransforms();
+        EnsureAllRowsVisible();
+        _lastDropMs = clock.Elapsed.TotalMilliseconds;
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (moved)
+            {
+                _player.SetOrder(_view);
+                if (Environment.GetEnvironmentVariable("LYRIC_DROP_LOG") == "1")
+                {
+                    try
+                    {
+                        System.IO.File.AppendAllText(System.IO.Path.Combine(AppPaths.DataDir, "drop.log"),
+                            $"from={from} to={finalIndex} dragged={song.DisplayTitle}\n" +
+                            $"  view=[{string.Join(",", _view.Select(s => s.DisplayTitle))}]\n" +
+                            $"  model=[{string.Join(",", _player.Songs.Select(s => s.DisplayTitle))}]\n");
+                    }
+                    catch { }
+                }
+            }
+            UpdateListFooter();
+            _dropAnimating = false;
+        }), DispatcherPriority.Background);
+    }
+
+    private void AnimateRowsFromOffsets(Dictionary<Song, double> before, int ms, Song movedSong)
+    {
+        foreach (var (song, oldY) in before)
+        {
+            if (ReferenceEquals(song, movedSong)) continue;
+            if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is not ListBoxItem item) continue;
+            if (item.Visibility != Visibility.Visible) continue;
+            double newY = item.TranslatePoint(new Point(0, 0), lstSongs).Y;
+            double delta = oldY - newY;
+            if (Math.Abs(delta) < 0.5) continue;
+
+            var slide = new TranslateTransform(0, delta);
+            item.RenderTransform = slide;
+            var animation = new DoubleAnimation(delta, 0, new Duration(TimeSpan.FromMilliseconds(ms)))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            };
+            animation.Completed += (_, _) =>
+            {
+                slide.BeginAnimation(TranslateTransform.YProperty, null);
+                if (ReferenceEquals(item.RenderTransform, slide)) item.RenderTransform = Transform.Identity;
+            };
+            slide.BeginAnimation(TranslateTransform.YProperty, animation, HandoffBehavior.SnapshotAndReplace);
+        }
+    }
+
+    private void ResetRowTransforms()
+    {
+        foreach (var song in _view)
+        {
+            if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is not ListBoxItem item) continue;
+            if (item.RenderTransform is TranslateTransform shift)
+                shift.BeginAnimation(TranslateTransform.YProperty, null);
+            item.RenderTransform = Transform.Identity;
+        }
+        _gapOpen = 0;
+    }
+
+    /// <summary>Safety net for recycled containers: no song row may stay Hidden/Collapsed after a
+    /// drag, including the source row if its container was re-created by the layout pass.</summary>
+    private void EnsureAllRowsVisible()
+    {
+        foreach (var song in _view)
+        {
+            if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is ListBoxItem item &&
+                item.Visibility != Visibility.Visible)
+                item.Visibility = Visibility.Visible;
+        }
+    }
+
+    private double GhostSlotTopForFinal(Song song, ListBoxItem? source)
+    {
+        if (source == null) return -1;
+        double top = source.TranslatePoint(new Point(0, 0), lstSongs).Y;
+        return top + _listToDragLayer.Y;
     }
 
     private double _lastDropMs;
@@ -1724,6 +2071,7 @@ public partial class MainWindow : Window
             _ghost = null;
         }
         _sourceItem = null;
+        _dragFromIndex = -1;
 
         // No rebuild: the ObservableCollection move already moved the container, and re-creating every
         // row (templates, cover bitmaps) cost ~27 ms on the landing frame.
@@ -1752,12 +2100,22 @@ public partial class MainWindow : Window
 
     private double _ghostTop;
 
-    /// <summary>Moves the lifted card and remembers where it is: a drag that never ran DragOver has
-    /// no Canvas.Top (NaN), and animating to NaN throws.</summary>
-    private void MoveGhost(double top)
+    /// <summary>Moves the lifted live row via a render transform (not layout) and remembers where it
+    /// is. Coordinates are drag-layer coordinates; the caller converts from the list's coordinates.</summary>
+    private void MoveGhost(double topInDragLayer)
     {
-        _ghostTop = Math.Clamp(top, 0, Math.Max(0, dragLayer.ActualHeight - (_ghost?.Height ?? 0)));
-        if (_ghost != null) Canvas.SetTop(_ghost, _ghostTop);
+        _ghostTop = Math.Clamp(topInDragLayer, 0,
+            Math.Max(0, dragLayer.ActualHeight - (_ghost?.Height ?? 0)));
+        if (_ghost != null && _ghostShift != null)
+        {
+            _ghostShift.Y = _ghostTop - Canvas.GetTop(_ghost);
+            // The backdrop crop must stay registered to the window background while the ghost moves.
+            if (_ghostBackdropBrush != null)
+                _ghostBackdropBrush.Viewbox = new Rect(
+                    _ghostRootBase.X - _ghostBackdropRegion.X,
+                    _ghostRootBase.Y + _ghostShift.Y - _ghostBackdropRegion.Y,
+                    _ghostBackdropBrush.Viewbox.Width, _ghostBackdropBrush.Viewbox.Height);
+        }
     }
 
     private void OnSongDragOver(object sender, DragEventArgs e)
@@ -1767,8 +2125,7 @@ public partial class MainWindow : Window
         if (!dragging || _ghost == null || e.Data.GetData(typeof(Song)) is not Song dragged) { e.Handled = true; return; }
 
         var position = e.GetPosition(lstSongs);
-        Canvas.SetLeft(_ghost, 8);
-        MoveGhost(position.Y - _grabOffsetY);
+        MoveGhost(_listToDragLayer.Y + position.Y - _grabOffsetY);
 
         int target = FindInsertIndex(position, dragged);
         if (target != _insertIndex)
@@ -1789,8 +2146,7 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
         if (_ghost != null)
         {
-            Canvas.SetLeft(_ghost, 8);
-            MoveGhost(pointerY - _grabOffsetY);
+            MoveGhost(_listToDragLayer.Y + pointerY - _grabOffsetY);
         }
         _insertIndex = _view.Count;   // trailing slot
         OpenGap(_view.Count);
@@ -1826,19 +2182,32 @@ public partial class MainWindow : Window
 
     internal string DebugOrder() => string.Join(" | ", _view.Select(s => s.DisplayTitle));
 
-    /// <summary>First row whose vertical centre is below the cursor becomes the insertion slot.</summary>
+    /// <summary>
+    /// First row whose vertical centre is below the cursor becomes the insertion slot. The hit test
+    /// deliberately ignores the animated gap offsets: otherwise the rows we just moved would feed
+    /// back into the hit test and make the gap chase itself. Do not snap back to the previous slot
+    /// when the cursor is merely near a row centre: that previous "hysteresis" could keep the gap
+    /// at the source while the floating row had already moved many rows away, which is what made
+    /// the lower rows overlap during fast drags.
+    /// </summary>
     private int FindInsertIndex(Point position, Song dragged)
     {
+        int raw = _view.Count;
+
         for (int i = 0; i < _view.Count; i++)
         {
             var song = _view[i];
             if (ReferenceEquals(song, dragged)) continue;
             if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is not ListBoxItem container) continue;
             if (container.Visibility != Visibility.Visible) continue;
+
             double top = container.TranslatePoint(new Point(0, 0), lstSongs).Y;
-            if (position.Y < top + container.ActualHeight / 2) return i;
+            if (container.RenderTransform is TranslateTransform shift) top -= shift.Y;
+            double centre = top + container.ActualHeight / 2;
+            if (raw == _view.Count && position.Y < centre) raw = i;
         }
-        return _view.Count;          // below every row: a slot after the last one
+
+        return raw;
     }
 
     /// <summary>
@@ -1846,20 +2215,41 @@ public partial class MainWindow : Window
     /// (what this used to do) forces a full list layout on every DragOver, which is where the frame
     /// time and the hitch at the release came from — a transform only re-composites.
     /// </summary>
+    private int FinalIndexForSlot(int slot, int from)
+    {
+        if (_view.Count == 0 || from < 0) return 0;
+        int final = slot;
+        if (from < final) final--;
+        return Math.Clamp(final, 0, _view.Count - 1);
+    }
+
+    /// <summary>
+    /// Moves the placeholder gap to the slot during the drag. The source container stays Hidden at
+    /// its original layout position; rows between it and the destination shift by exactly one row,
+    /// so the source slot is filled by the next row while the new slot opens. There is always
+    /// exactly one gap, never a removed source slot plus a second opened gap.
+    /// </summary>
     private void OpenGap(int index)
     {
-        // Full row height, not two thirds of it: the dragged card is a whole row tall, so a shorter
-        // gap made it overlap the row underneath and that row looked shoved into the next one.
-        double gap = Math.Max(_rowHeight - 2, 20);
+        if (_dragFromIndex < 0 || _view.Count == 0) return;
+        double gap = Math.Max(_rowHeight, 20);
         int slot = Math.Clamp(index, 0, _view.Count);
+        int finalIndex = FinalIndexForSlot(slot, _dragFromIndex);
+
         for (int i = 0; i < _view.Count; i++)
         {
             if (lstSongs.ItemContainerGenerator.ContainerFromItem(_view[i]) is not ListBoxItem item) continue;
             if (ReferenceEquals(item, _sourceItem)) continue;
-            double target = i >= slot ? gap : 0;
-            // Instant, not animated: during a fast drag the 150 ms slide could not keep up with
-            // the card, so the card overlapped the row that had not moved out of the way yet.
-            Slide(item, target, 0);
+
+            double target = 0;
+            if (finalIndex > _dragFromIndex && i > _dragFromIndex && i <= finalIndex)
+                target = -gap;
+            else if (finalIndex < _dragFromIndex && i >= finalIndex && i < _dragFromIndex)
+                target = gap;
+
+            // The floating row is allowed to pass over rows that are still easing into place; that
+            // is what makes the list feel like it is physically making room instead of teleporting.
+            Slide(item, target, 150);
         }
         _gapOpen = gap;
     }
@@ -1891,11 +2281,14 @@ public partial class MainWindow : Window
             transform.Y = offset;
             return;
         }
+        // SnapshotAndReplace makes a rapid target change continue from the row's current visual
+        // offset instead of restarting from its base position. That is the whole difference between
+        // a smooth retarget and a visible twitch when the pointer crosses several rows quickly.
         transform.BeginAnimation(TranslateTransform.YProperty,
             new DoubleAnimation(offset, TimeSpan.FromMilliseconds(ms))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            });
+            }, HandoffBehavior.SnapshotAndReplace);
     }
 
     private Dictionary<Song, double> CaptureItemOffsets()
@@ -1917,9 +2310,13 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            // A very fast drop can commit before this deferred drag-start pass runs; the drop owns
+            // the row transforms now, so a stale pass must not restart them.
+            if (_dropAnimating) return;
             foreach (var (song, oldY) in before)
             {
                 if (lstSongs.ItemContainerGenerator.ContainerFromItem(song) is not ListBoxItem item) continue;
+                if (item.Visibility != Visibility.Visible) continue;   // the lifted source row stays out
                 double newY = item.TranslatePoint(new Point(0, 0), lstSongs).Y;
                 double delta = oldY - newY;
                 if (Math.Abs(delta) < 0.5) continue;
@@ -1981,14 +2378,15 @@ public partial class MainWindow : Window
         if (_view.Count < 3) return;
         var dragged = _view[0];
         BeginDrag(dragged);
+        _grabOffsetY = _rowHeight / 2;
         Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
         if (_ghost != null)
         {
-            Canvas.SetLeft(_ghost, 8);
-            MoveGhost(pointerY - _grabOffsetY);
+            MoveGhost(_listToDragLayer.Y + pointerY - _grabOffsetY);
         }
-        _insertIndex = _view.Count;   // trailing slot
-        OpenGap(_view.Count);
+        _insertIndex = FindInsertIndex(new Point(0, pointerY), dragged);
+        OpenGap(_insertIndex);
+
     }
 
     /// <summary>QA hook: performs a reorder and reports whether rows were animated.</summary>
@@ -2940,6 +3338,7 @@ public partial class MainWindow : Window
         // 清除界面状态下，曲库那两层要保持收起（上面那几行是给正常状态用的）。
         ApplyCleanUiVisibility();
         ApplySpectrumOcclusion();
+        ScheduleGhostBackdropPrewarm();
     }
 
     /// <summary>主页 UI（侧栏 + 列表）成组淡入淡出：两条动画都结束了才回调。</summary>
@@ -4187,6 +4586,7 @@ public partial class MainWindow : Window
         {
             UpdatePictureInk();
         }
+        ScheduleGhostBackdropPrewarm();
         ScheduleSettingsSave();
     }
 
@@ -4432,6 +4832,7 @@ public partial class MainWindow : Window
         // geometry pass in ApplyAppearance always bailed with "no-src" and the image kept whatever size
         // the previous track had. Re-run it here once the bitmap actually exists.
         ApplyThemeImageGeometry(_themeBlurApplied);
+        ScheduleGhostBackdropPrewarm();
     }
 
     private static BitmapSource? LoadBitmap(string path)
@@ -4506,7 +4907,7 @@ public partial class MainWindow : Window
     {
         string ghost = _ghost == null
             ? "none"
-            : $"top={Canvas.GetTop(_ghost):0} op={_ghost.Opacity:0.00} h={_ghost.ActualHeight:0}";
+            : $"top={Canvas.GetTop(_ghost) + (_ghostShift?.Y ?? 0):0} op={_ghost.Opacity:0.00} h={_ghost.ActualHeight:0}";
         int animated = 0;
         foreach (var song in _view)
         {
